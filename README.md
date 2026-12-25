@@ -47,10 +47,9 @@
 
 ## 실행
 
-`gpyo-crypto` 는 지금 `file:../gpyo-crypto` 의존성입니다. 옆 디렉터리에 받아 빌드해 두어야 합니다. **배포 전에 git 또는 npm 의존성으로 바꿔야 합니다** (Vercel 빌드에서는 옆 디렉터리가 없습니다).
+`gpyo-crypto` 는 커밋을 고정한 깃 의존성으로 받습니다.
 
 ```bash
-(cd ../gpyo-crypto && npm ci && npm run build)
 npm ci
 cp .env.example .env          # 값 채우기
 npx prisma migrate deploy     # 스키마 적용 (BOX_DATABASE_URL 필요)

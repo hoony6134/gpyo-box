@@ -1,7 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "prisma generate",
-  "rewrites": [{ "source": "/(.*)", "destination": "/api" }],
-  "functions": { "api/index.ts": { "maxDuration": 60 } },
+  "buildCommand": "npm run build",
+  "functions": {
+    "api/index.ts": { "includeFiles": "{dist/**,node_modules/.prisma/client/**,prisma/schema.prisma}", "maxDuration": 60 }
+  },
+  "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }],
   "build": { "env": { "NODEJS_HELPERS": "0" } }
 }

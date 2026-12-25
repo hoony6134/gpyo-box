@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { it } from "node:test";
-import handler from "../api/index.js";
+import handler from "../src/serverless.js";
 
 // Vercel 에 올려 본 것은 아니다. 진입점이 요청을 앱으로 넘기는지만 본다.
 it("서버리스 진입점이 요청을 처리한다", async () => {
