@@ -1,9 +1,22 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "prisma migrate deploy && npm run build",
+  "framework": null,
+  "buildCommand": "npm run vercel-build",
   "functions": {
-    "api/index.ts": { "includeFiles": "{dist/**,node_modules/.prisma/client/**,prisma/schema.prisma}", "maxDuration": 60 }
+    "api/index.ts": {
+      "includeFiles": "{dist/**,node_modules/.prisma/client/**,prisma/schema.prisma}",
+      "maxDuration": 60
+    }
   },
-  "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }],
-  "build": { "env": { "NODEJS_HELPERS": "0" } }
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api/index"
+    }
+  ],
+  "build": {
+    "env": {
+      "NODEJS_HELPERS": "0"
+    }
+  }
 }

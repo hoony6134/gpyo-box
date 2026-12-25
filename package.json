@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "prisma generate && tsc -p tsconfig.build.json",
+    "vercel-build": "prisma migrate deploy && npm run build",
     "start": "node dist/main.js",
     "dev": "tsc -p tsconfig.build.json && node --env-file=.env dist/main.js",
     "typecheck": "tsc --noEmit",
