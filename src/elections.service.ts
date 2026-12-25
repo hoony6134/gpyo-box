@@ -1,0 +1,297 @@
+import { Injectable } from "@nestjs/common";
+import prismaPkg, { type BoxElection, type Prisma } from "@prisma/client";
+import {
+  aggregateBoard, assembleTally, chainNext, checkBallot, checkToken, decCtx, electionKey, genesis, receiptOf, ristretto, scheme,
+  type BoardJson, type ElectionJson, type RistrettoPoint, type ShareJson, type TallyJson,
+} from "gpyo-crypto";
+import { ApiError, badRequest } from "./errors.js";
+import { PrismaService } from "./prisma.service.js";
+import { isHex, isToken, normalizeElection, parseShares, parseTime } from "./validate.js";
+
+type Tx = Prisma.TransactionClient;
+export type BoxStatus = "PENDING" | "OPEN" | "CLOSED" | "TALLIED" | "SEALED";
+
+const S = scheme(ristretto);
+const TX = { maxWait: 15_000, timeout: 20_000 };
+const MAX_BALLOT_CHARS = 200_000;
+const json = (v: unknown) => v as Prisma.InputJsonValue;
+
+const notFound = () => new ApiError(404, "ELECTION_NOT_FOUND", "선거를 찾을 수 없습니다.");
+const notOpen = (status: BoxStatus) =>
+  new ApiError(409, "ELECTION_NOT_OPEN", status === "PENDING" ? "아직 투표가 시작되지 않았습니다." : "투표가 끝났습니다.");
+const changed = () => new ApiError(409, "BOARD_CHANGED", "처리하는 동안 게시판이 바뀌었습니다. 다시 시도해 주세요.");
+
+export function statusOf(row: Pick<BoxElection, "phase" | "opensAt" | "closesAt">, now = new Date()): BoxStatus {
+  if (row.phase === "TALLIED") return "TALLIED";
+  if (row.phase === "SEALED") return "SEALED";
+  if (now < row.opensAt) return "PENDING";
+  return now < row.closesAt ? "OPEN" : "CLOSED";
+}
+
+@Injectable()
+export class ElectionsService {
+  // 선거 공개키(위원 키의 곱)는 증명 검증까지 포함해 계산하므로 설정 버전별로 기억해 둔다.
+  private readonly keys = new Map<string, RistrettoPoint>();
+
+  constructor(private readonly db: PrismaService) {}
+
+  private electionOf(row: BoxElection): ElectionJson {
+    return normalizeElection(row.election, row.id);
+  }
+
+  private keyOf(row: BoxElection, e: ElectionJson): RistrettoPoint {
+    const k = `${row.id}#${row.configVersion}`;
+    let h = this.keys.get(k);
+    if (!h) {
+      h = electionKey(e).h;
+      if (this.keys.size > 256) this.keys.clear();
+      this.keys.set(k, h);
+    }
+    return h;
+  }
+
+  private async row(id: string): Promise<BoxElection> {
+    const row = await this.db.boxElection.findUnique({ where: { id } });
+    if (!row) throw notFound();
+    return row;
+  }
+
+  /** 선거 행을 잠근다. 같은 선거의 쓰기(표 덧붙이기·설정 변경·복호화 제출)는 이 잠금으로 한 줄로 선다. */
+  private async lock(tx: Tx, id: string): Promise<BoxElection | null> {
+    await tx.$queryRaw`SELECT 1 FROM "BoxElection" WHERE "id" = ${id} FOR UPDATE`;
+    return tx.boxElection.findUnique({ where: { id } });
+  }
+
+  private async submitted(id: string, client: Tx | PrismaService = this.db): Promise<number[]> {
+    const rows = await client.partialDecryption.findMany({ where: { electionId: id }, select: { trustee: true }, orderBy: { trustee: "asc" } });
+    return rows.map((r) => r.trustee);
+  }
+
+  private view(row: BoxElection, submitted: number[]) {
+    const election = this.electionOf(row);
+    return {
+      election,
+      status: statusOf(row),
+      opensAt: row.opensAt.toISOString(),
+      closesAt: row.closesAt.toISOString(),
+      head: { count: row.count, chainHash: row.headHash },
+      decryptions: { submitted, required: election.trustees.length },
+    };
+  }
+
+  // ── 내부 호출 (gpyo-api) ──
+
+  async register(id: string, body: unknown) {
+    const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
+    const election = normalizeElection(b.election, id);
+    const opensAt = parseTime(b.opensAt), closesAt = parseTime(b.closesAt);
+    if (!(opensAt < closesAt)) throw badRequest("closesAt 은 opensAt 보다 뒤여야 합니다.");
+    return this.db.$transaction(async (tx) => {
+      const cur = await this.lock(tx, id);
+      if (!cur) {
+        const row = await tx.boxElection.create({ data: { id, election: json(election), opensAt, closesAt, headHash: genesis(id) } });
+        return this.view(row, []);
+      }
+      if (cur.phase !== "ACTIVE") throw new ApiError(409, "ELECTION_FINISHED", "개표했거나 종결한 선거는 바꿀 수 없습니다.");
+      const sameElection = JSON.stringify(this.electionOf(cur)) === JSON.stringify(election);
+      const sameOpens = cur.opensAt.getTime() === opensAt.getTime();
+      const sameCloses = cur.closesAt.getTime() === closesAt.getTime();
+      const submitted = await this.submitted(id, tx);
+      if (sameElection && sameOpens && sameCloses) return this.view(cur, submitted);
+      if (cur.count > 0 && !(sameElection && sameOpens)) {
+        throw new ApiError(409, "ELECTION_LOCKED", "표가 들어온 뒤에는 마감 시각만 바꿀 수 있습니다.");
+      }
+      if (submitted.length > 0) throw new ApiError(409, "DECRYPTION_STARTED", "복호화 제출이 시작된 뒤에는 선거를 바꿀 수 없습니다.");
+      const row = await tx.boxElection.update({
+        where: { id },
+        data: { election: json(election), opensAt, closesAt, configVersion: sameElection ? cur.configVersion : cur.configVersion + 1 },
+      });
+      return this.view(row, submitted);
+    }, TX);
+  }
+
+  async seal(id: string) {
+    return this.db.$transaction(async (tx) => {
+      const cur = await this.lock(tx, id);
+      if (!cur) throw notFound();
+      if (cur.phase === "TALLIED") throw new ApiError(409, "ALREADY_TALLIED", "이미 개표한 선거입니다.");
+      // 모자란 조각이 남아 있다가 나중에 채워지는 일이 없도록 지운다. 암호문(게시판)은 그대로 둔다.
+      await tx.partialDecryption.deleteMany({ where: { electionId: id } });
+      const row = cur.phase === "SEALED" ? cur : await tx.boxElection.update({ where: { id }, data: { phase: "SEALED" } });
+      return this.view(row, []);
+    }, TX);
+  }
+
+  // ── 공개 ──
+
+  async get(id: string) {
+    return this.view(await this.row(id), await this.submitted(id));
+  }
+
+  async submitBallot(id: string, body: unknown): Promise<{ receipt: string; revision: number; chainHash: string }> {
+    const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
+    const { token, signature, ballot } = b;
+    if (!isToken(token) || !isHex(signature, 2048) || typeof ballot !== "string" || ballot.length > MAX_BALLOT_CHARS) throw badRequest();
+
+    // 잠금 밖에서: 시간, 투표권 서명, 표의 증명
+    const pre = await this.row(id);
+    const st = statusOf(pre);
+    if (st !== "OPEN") throw notOpen(st);
+    const e = this.electionOf(pre);
+    if (!checkToken(e, token, signature)) throw new ApiError(403, "BAD_TOKEN", "투표권 서명이 올바르지 않습니다.");
+    try {
+      checkBallot(e, this.keyOf(pre, e), token, ballot);
+    } catch {
+      throw new ApiError(400, "BAD_BALLOT", "표의 형식이나 증명이 올바르지 않습니다.");
+    }
+    const receipt = receiptOf(ballot);
+
+    // 잠금 안에서: revision 규칙과 체인에 덧붙이기
+    try {
+      return await this.db.$transaction(async (tx) => {
+        const cur = await this.lock(tx, id);
+        if (!cur) throw notFound();
+        if (cur.configVersion !== pre.configVersion) throw changed();
+        const now = statusOf(cur);
+        if (now !== "OPEN") throw notOpen(now);
+        const last = await tx.ballotEntry.findFirst({ where: { electionId: id, token }, orderBy: { revision: "desc" }, select: { revision: true } });
+        if (last && !e.allowRevote) throw new ApiError(409, "TOKEN_USED", "이미 사용한 투표권입니다.");
+        const revision = last ? last.revision + 1 : 0;
+        const chainHash = chainNext(cur.headHash, token, revision, receipt);
+        await tx.ballotEntry.create({
+          data: { electionId: id, index: cur.count, token, signature, revision, ballot, receipt, prevHash: cur.headHash, chainHash },
+        });
+        await tx.boxElection.update({ where: { id }, data: { count: cur.count + 1, headHash: chainHash } });
+        return { receipt, revision, chainHash };
+      }, TX);
+    } catch (err) {
+      if (err instanceof prismaPkg.Prisma.PrismaClientKnownRequestError && err.code === "P2002") throw changed();
+      throw err;
+    }
+  }
+
+  async receipt(id: string, receipt: string): Promise<{ found: boolean; index?: number }> {
+    await this.row(id);
+    if (typeof receipt !== "string" || !/^[0-9a-f]{64}$/.test(receipt)) return { found: false };
+    const en = await this.db.ballotEntry.findFirst({ where: { electionId: id, receipt }, orderBy: { index: "asc" }, select: { index: true } });
+    return en ? { found: true, index: en.index } : { found: false };
+  }
+
+  private async snapshot(id: string, client: Tx | PrismaService = this.db) {
+    const row = await client.boxElection.findUnique({
+      where: { id },
+      include: {
+        entries: { orderBy: { index: "asc" }, select: { token: true, signature: true, revision: true, ballot: true, receipt: true, chainHash: true } },
+        decryptions: { orderBy: { trustee: "asc" } },
+      },
+    });
+    if (!row) throw notFound();
+    const { entries, decryptions, ...rest } = row;
+    const board: BoardJson = { format: "gpyo-board/v1", election: this.electionOf(rest), entries, tally: (rest.tally as TallyJson | null) ?? null };
+    return { row: rest, board, decryptions };
+  }
+
+  async board(id: string): Promise<BoardJson> {
+    // 기록과 머리 값이 어긋나지 않게 한 트랜잭션(같은 스냅숏)에서 읽는다.
+    return (await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" })).board;
+  }
+
+  async aggregate(id: string): Promise<{ count: number; chainHash: string }> {
+    const row = await this.row(id);
+    const st = statusOf(row);
+    if (st === "PENDING" || st === "OPEN") throw new ApiError(409, "NOT_CLOSED", "투표가 끝난 뒤에만 볼 수 있습니다.");
+    return { count: row.count, chainHash: row.headHash };
+  }
+
+  async submitDecryption(id: string, body: unknown) {
+    const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
+    const trustee = b.trustee;
+    const snap = await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" });
+    const e = snap.board.election, n = e.trustees.length;
+    this.requireDecryptable(snap.row);
+    if (typeof trustee !== "number" || !Number.isInteger(trustee) || trustee < 0 || trustee >= n) throw badRequest("개표 위원 번호가 올바르지 않습니다.");
+    const shares = parseShares(e, b.shares);
+    const already = () => new ApiError(409, "ALREADY_SUBMITTED", "이미 부분 복호화를 제출한 위원입니다.");
+    if (snap.decryptions.some((d) => d.trustee === trustee)) throw already();
+    const badProof = () => new ApiError(400, "BAD_PROOF", "부분 복호화의 증명이 올바르지 않습니다.");
+
+    // 증명이 곧 인증이다: 위원의 공개키로, 지금 게시판의 합친 암호문에 대한 조각인지 확인한다.
+    const others = new Map(snap.decryptions.map((d) => [d.trustee, d.shares as unknown as ShareJson[][]]));
+    let tally: TallyJson | null = null;
+    if (others.size === n - 1) {
+      // 마지막 조각이면 결과를 만들면서 전체를 한 번에 검증한다 (앞선 조각은 받을 때 이미 검증했다).
+      try {
+        tally = assembleTally(snap.board, Array.from({ length: n }, (_, t) => (t === trustee ? shares : others.get(t)!)));
+      } catch {
+        throw badProof();
+      }
+    } else if (!this.verifyShares(snap.board, trustee, shares)) throw badProof();
+
+    let submitted: number[];
+    try {
+      submitted = await this.db.$transaction(async (tx) => {
+        const cur = await this.lock(tx, id);
+        if (!cur) throw notFound();
+        this.requireDecryptable(cur);
+        if (cur.count !== snap.row.count || cur.headHash !== snap.row.headHash || cur.configVersion !== snap.row.configVersion) throw changed();
+        const before = await this.submitted(id, tx);
+        if (before.includes(trustee)) throw already();
+        await tx.partialDecryption.create({ data: { electionId: id, trustee, shares: json(shares) } });
+        // 밖에서 만든 결과는 그때 본 조각들과 지금 저장된 조각들이 같을 때만 쓴다.
+        if (tally && before.length === n - 1 && before.every((t) => others.has(t))) {
+          await tx.boxElection.update({ where: { id }, data: { tally: json(tally), phase: "TALLIED" } });
+        } else tally = null;
+        return [...before, trustee].sort((x, y) => x - y);
+      }, TX);
+    } catch (err) {
+      if (err instanceof prismaPkg.Prisma.PrismaClientKnownRequestError && err.code === "P2002") throw already();
+      throw err;
+    }
+    // 두 위원이 동시에 마지막 조각을 낸 경우: 둘 다 저장만 했으므로 여기서 결과를 만든다.
+    if (!tally && submitted.length === n) await this.finalize(id);
+    const row = await this.row(id);
+    return { status: statusOf(row), submitted, required: n };
+  }
+
+  private requireDecryptable(row: Pick<BoxElection, "phase" | "opensAt" | "closesAt">) {
+    const st = statusOf(row);
+    if (st === "SEALED") throw new ApiError(409, "SEALED", "미개표로 종결한 선거입니다. 복호화를 받지 않습니다.");
+    if (st === "TALLIED") throw new ApiError(409, "ALREADY_TALLIED", "이미 개표한 선거입니다.");
+    if (st !== "CLOSED") throw new ApiError(409, "NOT_CLOSED", "투표가 끝난 뒤에만 제출할 수 있습니다.");
+  }
+
+  /** 위원 한 명의 조각이 합친 암호문에 대한 올바른 부분 복호화인지 (PROTOCOL.md 5절) */
+  private verifyShares(board: BoardJson, trustee: number, shares: ShareJson[][]): boolean {
+    try {
+      const hi = electionKey(board.election).hs[trustee];
+      const scalar = (s: string) => {
+        const x = BigInt("0x" + s);
+        if (x >= ristretto.q) throw new Error("scalar");
+        return x;
+      };
+      return aggregateBoard(board).every((rowCts, k) => rowCts.every((ct, o) => {
+        const s = shares[k][o];
+        return S.verifyShare(decCtx(board.election.id, k, o, trustee), hi, ct, {
+          d: ristretto.dec(Buffer.from(s.d, "hex")),
+          proof: { c: scalar(s.proof.c), z: scalar(s.proof.z) },
+        });
+      }));
+    } catch {
+      return false;
+    }
+  }
+
+  /** 조각이 모두 모였는데 결과가 없으면 만든다. */
+  private async finalize(id: string): Promise<void> {
+    const snap = await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" });
+    const n = snap.board.election.trustees.length;
+    if (snap.row.phase !== "ACTIVE" || snap.decryptions.length !== n) return;
+    const tally = assembleTally(snap.board, snap.decryptions.map((d) => d.shares as unknown as ShareJson[][]));
+    await this.db.$transaction(async (tx) => {
+      const cur = await this.lock(tx, id);
+      if (!cur || cur.phase !== "ACTIVE" || cur.count !== snap.row.count || cur.headHash !== snap.row.headHash) return;
+      if ((await this.submitted(id, tx)).length !== n) return;
+      await tx.boxElection.update({ where: { id }, data: { tally: json(tally), phase: "TALLIED" } });
+    }, TX);
+  }
+}
