@@ -1,0 +1,83 @@
+# gpyo-box
+
+지표(GIST 학부 전자투표)의 **투표함 + 공개 게시판** 서비스입니다. 암호화된 표를 받아 해시 체인으로 이어 붙이고, 누구나 내려받아 검증할 수 있는 게시판 기록(`gpyo-board/v1`)을 공개합니다. 개표 위원의 부분 복호화를 받아 증명을 확인한 뒤 합계를 만듭니다. 개별 표는 복호화하지 않습니다.
+
+- HTTP 규약: `gpyo-docs/API.md` 의 "공통", "gpyo-api → gpyo-box", "gpyo-box"
+- 암호 규약과 기록 형식: `gpyo-crypto/PROTOCOL.md`. 암호 계산은 모두 `gpyo-crypto` 의 함수를 씁니다.
+- NestJS + Prisma 6 + PostgreSQL, Node 22 (ESM)
+
+## 남기지 않는 것
+
+이 서비스는 발급 서비스(`gpyo-api`)와 다른 사업자·도메인·DB 에 두는 것을 전제로 합니다. 누가 투표권을 받았는지 아는 쪽과 표를 받는 쪽의 기록을 맞춰 볼 수 없게 하려는 것입니다.
+
+- 세션·쿠키·로그인이 없습니다. 공개 경로는 `Authorization` 을 받지 않습니다.
+- 접속 IP, User-Agent, 제출 시각을 저장하지 않고 로그에도 쓰지 않습니다. 코드에서 이 값들을 읽지 않으며, Nest 로그와 요청 로그를 끄고(`logger: false`), `trust proxy` 를 켜지 않습니다.
+- DB 에 사용자 식별자 컬럼이 없습니다. `BallotEntry` 를 포함한 모든 테이블에 `createdAt`/`updatedAt` 이 없고, 시각 컬럼은 선거의 `opensAt`·`closesAt` 뿐입니다. 시험(`test/e2e.test.ts`)이 실제 DB 의 컬럼 목록으로 이를 확인합니다.
+- 서버 오류는 오류의 종류(클래스 이름, Prisma 오류 코드)만 표준 오류에 한 줄 적습니다. 요청 내용은 적지 않습니다. 다른 곳에서 `console` 을 쓰면 lint 가 막습니다.
+
+**한계**: 위는 이 애플리케이션이 하는 일입니다. 호스팅 사업자(Vercel 등)와 DB 사업자가 자기 쪽에서 남기는 접속 기록은 이 코드로 끌 수 없습니다. 게시판의 기록 순서(`index`)는 공개 정보입니다.
+
+## 경로
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/v1/elections/:id` | 선거 정보, 상태, 체인의 머리, 복호화 제출 현황 |
+| POST | `/v1/elections/:id/ballots` | `{ token, signature, ballot }` → `{ receipt, revision, chainHash }` |
+| GET | `/v1/elections/:id/receipts/:receipt` | `{ found, index? }` |
+| GET | `/v1/elections/:id/board` | 게시판 기록 전체 (`BoardJson`) |
+| GET | `/v1/elections/:id/aggregate` | 마감 후 `{ count, chainHash }` |
+| POST | `/v1/elections/:id/decryptions` | `{ trustee, shares }` 부분 복호화 제출 |
+| PUT | `/internal/elections/:id` | (gpyo-api) 선거 등록·마감 시각 변경 |
+| POST | `/internal/elections/:id/seal` | (gpyo-api) 미개표 종결 |
+
+오류는 `{ "code": "…", "message": "…" }` 입니다.
+
+- 표 제출은 선거 행 잠금(`SELECT … FOR UPDATE`)으로 선거마다 한 줄로 처리해 체인이 갈라지지 않습니다. 서명·증명 검증은 잠금 밖에서 합니다.
+- `/internal/…` 은 `X-Gpyo-Signature`(Ed25519, 16진)로 인증합니다. 서명 대상은 `<메서드> <경로>\n<본문 그대로>` 입니다.
+- 복호화 제출은 증명이 곧 인증입니다. 위원의 공개키와 게시판의 합친 암호문으로 검증하며, 전원이 내면 `assembleTally` 로 결과를 만들어 게시판에 넣습니다.
+
+## 환경 변수
+
+| 이름 | 설명 |
+|---|---|
+| `BOX_DATABASE_URL` | PostgreSQL 주소. gpyo-api 와 다른 DB |
+| `API_VERIFY_KEY` | gpyo-api 의 Ed25519 공개키 (16진 64자). 없으면 내부 경로는 503 |
+| `WEB_ORIGIN` | CORS 로 허용할 gpyo-web 의 출처. 없으면 어떤 출처도 허용하지 않습니다 |
+| `PORT` | 로컬 실행 포트 (기본 3002) |
+
+## 실행
+
+`gpyo-crypto` 는 지금 `file:../gpyo-crypto` 의존성입니다. 옆 디렉터리에 받아 빌드해 두어야 합니다. **배포 전에 git 또는 npm 의존성으로 바꿔야 합니다** (Vercel 빌드에서는 옆 디렉터리가 없습니다).
+
+```bash
+(cd ../gpyo-crypto && npm ci && npm run build)
+npm ci
+cp .env.example .env          # 값 채우기
+npx prisma migrate deploy     # 스키마 적용 (BOX_DATABASE_URL 필요)
+npm run build
+node --env-file=.env dist/main.js
+```
+
+## 시험
+
+PostgreSQL 이 필요합니다. 시험은 `gpyo-crypto` 를 클라이언트로 써서 선거 전체를 HTTP 로 돌립니다: 서명된 등록 → 은닉 서명 투표권으로 표 제출 → 중복·잘못된 증명·잘못된 서명·시간 밖 제출 거부 → 동시 제출 → 재투표 → 부분 복호화 → 결과. 끝으로 받은 게시판을 `verifyBoard` 와 독립 검증기 `../gpyo-verify/verify.py` 로 검증합니다 (검증기 위치는 `GPYO_VERIFY` 로 바꿀 수 있고, 없으면 그 단계만 건너뜁니다).
+
+```bash
+export BOX_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/gpyo_box_test
+npm test            # 스키마를 이 DB 에 맞춘 뒤(prisma db push) 실행합니다. 시험 전용 DB 를 쓰세요.
+npm run lint
+npm run typecheck
+```
+
+## 배포 (Vercel)
+
+`api/index.ts` 가 서버리스 진입점이고 `vercel.json` 이 모든 경로를 그 함수로 보냅니다. **Vercel 에 실제로 올려 시험하지는 않았습니다.** 올리기 전에 확인할 것:
+
+- `gpyo-crypto` 의존성을 `file:` 에서 바꾸기
+- 내부 경로의 서명 검증은 본문 원문이 필요합니다. Vercel 이 본문을 먼저 읽지 않도록 `NODEJS_HELPERS=0` 을 넣어 두었는데, 실제로 그렇게 동작하는지
+- 복호화 제출은 게시판 전체를 다시 검증하므로 표가 많으면 오래 걸립니다(표 한 장에 수십 ms). 함수 실행 시간 제한을 넘지 않는지
+- 호스팅·DB 사업자의 접속 기록 보존 설정
+
+## 라이선스
+
+AGPL-3.0-only
