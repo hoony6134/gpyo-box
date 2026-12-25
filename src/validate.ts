@@ -1,8 +1,9 @@
-import { contestShape, electionKey, type ContestJson, type ElectionJson, type ShareJson } from "gpyo-crypto";
+import { contestShape, electionKey, type ContestJson, type ElectionJson, type KeygenJson, type ShareJson } from "gpyo-crypto";
 import { ApiError, badRequest } from "./errors.js";
 
 const HEX = /^[0-9a-f]+$/;
 const HEX64 = /^[0-9a-f]{64}$/;
+const HEX128 = /^[0-9a-f]{128}$/;
 // 선거 id 는 암호 문맥 문자열에 `|` 로 구분되어 들어가므로 글자를 제한한다.
 const ID = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -75,25 +76,72 @@ export function normalizeElection(raw: unknown, id: string): ElectionJson {
   if (ballotChars({ contests }) > MAX_BALLOT_CHARS) throw bad("칸이 너무 많아 표가 길이 상한을 넘습니다");
   const ik = raw.issuerKey;
   if (!isObj(ik) || typeof ik.n !== "string" || typeof ik.e !== "string" || !HEX.test(ik.n) || !HEX.test(ik.e) || ik.n.length > 2048 || ik.e.length > 16) throw bad("발급 공개키");
-  if (!Array.isArray(raw.trustees) || raw.trustees.length < 1 || raw.trustees.length > 32) throw bad("개표 위원 수");
-  const trustees = raw.trustees.map((t: unknown) => {
-    if (!isObj(t) || !isObj(t.pok) || !HEX64.test(String(t.h)) || !HEX64.test(String(t.pok.c)) || !HEX64.test(String(t.pok.z))) throw bad("개표 위원 키");
-    return { h: t.h as string, pok: { c: t.pok.c as string, z: t.pok.z as string } };
-  });
+  // 키 방식은 둘 중 하나다: 위원마다 따로 낸 키(trustees, 전원 방식) 또는 끝난 키 생성 의식의 기록(keygen, 문턱 방식).
+  if (raw.trustees !== undefined && raw.keygen !== undefined) throw bad("trustees 와 keygen 을 함께 쓸 수 없습니다");
+  const keys: Pick<ElectionJson, "trustees"> | Pick<ElectionJson, "keygen"> =
+    raw.keygen !== undefined ? { keygen: normalizeKeygen(raw.keygen, bad) } : { trustees: normalizeTrustees(raw.trustees, bad) };
+  // 전원 방식의 모양과 항목 순서는 문턱 방식이 생기기 전과 같다 (예전에 등록한 선거가 그대로 읽히게).
   const election: ElectionJson = {
     id,
     ...(raw.title !== undefined ? { title: raw.title } : {}),
     allowRevote: raw.allowRevote,
     contests,
     issuerKey: { n: ik.n, e: ik.e },
-    trustees,
+    ...keys,
   };
   try {
-    electionKey(election); // 위원 키 증명을 모두 확인한다
+    electionKey(election); // 위원 키 증명(문턱 방식은 키 생성 의식의 서명·증명 전부)을 확인한다
   } catch {
-    throw bad("개표 위원 키 증명");
+    throw bad(election.keygen ? "키 생성 의식의 기록" : "개표 위원 키 증명");
   }
   return election;
+}
+
+type Bad = (what: string) => ApiError;
+
+function normalizeTrustees(raw: unknown, bad: Bad): NonNullable<ElectionJson["trustees"]> {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 32) throw bad("개표 위원 수");
+  return raw.map((t: unknown) => {
+    if (!isObj(t) || !isObj(t.pok) || !HEX64.test(String(t.h)) || !HEX64.test(String(t.pok.c)) || !HEX64.test(String(t.pok.z))) throw bad("개표 위원 키");
+    return { h: t.h as string, pok: { c: t.pok.c as string, z: t.pok.z as string } };
+  });
+}
+
+/**
+ * 끝난 키 생성 의식의 기록(PROTOCOL.md 9.3절)을 정해진 항목과 순서로 다시 만든다. 서명과 증명은 electionKey 가 확인한다.
+ * 받은 글자를 그대로 두지 않고 읽은 값을 다시 적으므로 정수는 언제나 소수점 없는 십진수로 나간다 (9.1절).
+ * 끝나지 않은 기록(빈 자리)과 불만이 붙은 기록은 받지 않는다. 위원 한 명이 혼자 열 수 있는 t = 1 도 받지 않는다 (10.1절).
+ */
+function normalizeKeygen(raw: unknown, bad: Bad): KeygenJson {
+  const proof = (p: unknown) => {
+    if (!isObj(p) || !HEX64.test(String(p.c)) || !HEX64.test(String(p.z))) throw bad("키 생성 기록의 증명");
+    return { c: p.c as string, z: p.z as string };
+  };
+  if (!isObj(raw) || raw.mode !== "threshold") throw bad("키 방식");
+  const { t, n, ceremony } = raw;
+  if (typeof t !== "number" || typeof n !== "number" || !Number.isInteger(t) || !Number.isInteger(n) || t < 2 || t > n || n > 32) throw bad("문턱 설정 (2 ≤ t ≤ n ≤ 32)");
+  if (typeof ceremony !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(ceremony)) throw bad("키 생성 의식의 이름");
+  if (raw.complaints !== undefined) throw bad("불만이 제기된 키 생성 의식은 쓸 수 없습니다");
+  const slots = (v: unknown): unknown[] => {
+    if (!Array.isArray(v) || v.length !== n) throw bad("키 생성 기록의 자리 수");
+    return v;
+  };
+  return {
+    mode: "threshold", t, n, ceremony,
+    keys: slots(raw.keys).map((k) => {
+      if (!isObj(k) || !HEX64.test(String(k.e))) throw bad("통신 키 기록");
+      return { e: k.e as string, sig: proof(k.sig) };
+    }),
+    deals: slots(raw.deals).map((d, i) => {
+      if (!isObj(d) || !Array.isArray(d.commitments) || d.commitments.length !== t || !d.commitments.every((c) => HEX64.test(String(c)))) throw bad("분배 기록의 커밋");
+      if (!Array.isArray(d.shares) || d.shares.length !== n || !d.shares.every((x, j) => (j === i ? x === null : HEX128.test(String(x))))) throw bad("분배 기록의 몫");
+      return { commitments: d.commitments as string[], pok: proof(d.pok), shares: d.shares as (string | null)[], sig: proof(d.sig) };
+    }),
+    confirms: slots(raw.confirms).map((c) => {
+      if (!isObj(c)) throw bad("확인 기록");
+      return { sig: proof(c.sig) };
+    }),
+  };
 }
 
 /** `shares[문항][칸]` 이 선거의 문항 수·칸 수와 맞는지 본다. 칸은 단일 선택이면 선택지, 순위 선택이면 순위 조합이다. */

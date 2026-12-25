@@ -1,7 +1,10 @@
 // 시험 도우미: gpyo-api(선거 등록·투표권 발급), 유권자의 브라우저, 개표 위원의 역할을 gpyo-crypto 로 흉내 낸다.
 import { ed25519 } from "@noble/curves/ed25519.js";
 import type { NestExpressApplication } from "@nestjs/platform-express";
-import { castVote, issuerKey, newToken, token as tk, tokenMessage, trusteeDecrypt, trusteeKeygen, type BoardJson, type Choice, type ContestJson, type ElectionJson } from "gpyo-crypto";
+import {
+  castVote, dkgAccept, dkgNew, dkgNewSecret, dkgStep, issuerKey, newToken, token as tk, tokenMessage, trusteeDecrypt, trusteeKeygen,
+  type BoardJson, type Choice, type ContestJson, type ElectionJson, type KeygenJson,
+} from "gpyo-crypto";
 import type { AddressInfo } from "node:net";
 import { createApp } from "../src/app.js";
 import { signedMessage } from "../src/internal.guard.js";
@@ -51,10 +54,31 @@ let seq = 0;
 /** 문항: 숫자면 선택지가 그만큼인 단일 선택, 객체면 선택지 수 `n` 과 그 밖의 문항 설정(순위 선택 등) */
 export type ContestSpec = number | ({ n: number } & Omit<ContestJson, "options" | "title">);
 
-export async function makeElection(o: { contests: ContestSpec[]; revote: boolean; trustees?: number }): Promise<Sim> {
+/**
+ * 위원 n 명이 키 생성 의식(PROTOCOL.md 9절)을 끝까지 치른다. 위원의 기기가 하듯 dkgStep 이 시키는 기록만 올리고,
+ * 투표함이 하듯 dkgAccept 로만 받는다. `until` 을 주면 그 단계에서 멈춘 기록을 돌려준다.
+ */
+export function runCeremony(id: string, t: number, n: number, o: { name?: string; secrets?: string[]; until?: "keys" | "deals" | "confirms" } = {}): { keygen: KeygenJson; secrets: string[] } {
+  const secrets = o.secrets ?? Array.from({ length: n }, () => dkgNewSecret());
+  let kg = dkgNew(t, n, o.name ?? "1");
+  for (let round = 0; round < 3; round++) {
+    for (let i = 0; i < n; i++) {
+      const step = dkgStep(id, kg, i, secrets[i]);
+      if (step.action === "key" || step.action === "deal" || step.action === "confirm") {
+        if (o.until === (step.action === "key" ? "keys" : step.action === "deal" ? "deals" : "confirms") && i === n - 1) return { keygen: kg, secrets };
+        kg = dkgAccept(id, kg, { kind: step.action, trustee: i, record: step.record } as Parameters<typeof dkgAccept>[2]);
+      }
+    }
+  }
+  return { keygen: kg, secrets };
+}
+
+/** threshold 를 주면 문턱 방식(n 명 가운데 t 명)의 선거다: `trustees` 대신 끝난 키 생성 의식의 기록 `keygen` 이 들어가고, `xs` 는 위원의 비밀이다. */
+export async function makeElection(o: { contests: ContestSpec[]; revote: boolean; trustees?: number; threshold?: { t: number; n: number } }): Promise<Sim> {
   const id = `t${Date.now().toString(36)}-${seq++}-${hex(crypto.getRandomValues(new Uint8Array(4)))}`;
   const sk = await tk.generateIssuerKey(2048);
-  const keys = Array.from({ length: o.trustees ?? 3 }, (_, i) => trusteeKeygen(id, i));
+  const dkg = o.threshold ? runCeremony(id, o.threshold.t, o.threshold.n) : null;
+  const keys = dkg ? [] : Array.from({ length: o.trustees ?? 3 }, (_, i) => trusteeKeygen(id, i));
   const election: ElectionJson = {
     id, title: "시험 선거", allowRevote: o.revote,
     contests: o.contests.map((c, k) => {
@@ -62,9 +86,9 @@ export async function makeElection(o: { contests: ContestSpec[]; revote: boolean
       return { title: `문항 ${k + 1}`, options: Array.from({ length: n }, (_, i) => `선택지 ${i + 1}`), ...rest };
     }),
     issuerKey: { n: sk.n.toString(16), e: sk.e.toString(16) },
-    trustees: keys.map((k) => k.pub),
+    ...(dkg ? { keygen: dkg.keygen } : { trustees: keys.map((k) => k.pub) }),
   };
-  return { election, sk, xs: keys.map((k) => k.x), opensAt: new Date(Date.now() - 3600_000).toISOString(), closesAt: new Date(Date.now() + 3600_000).toISOString() };
+  return { election, sk, xs: dkg ? dkg.secrets : keys.map((k) => k.x), opensAt: new Date(Date.now() - 3600_000).toISOString(), closesAt: new Date(Date.now() + 3600_000).toISOString() };
 }
 
 export const register = (s: Server, sim: Sim, over: Partial<{ election: ElectionJson; opensAt: string; closesAt: string }> = {}) =>
@@ -100,9 +124,18 @@ export async function getBoardPaged(s: Server, sim: Sim): Promise<{ board: Board
   return { board: board!, pages };
 }
 
-/** 개표 위원이 자기 기기에서 게시판을 받아 부분 복호화한 뒤 제출한다. */
+/**
+ * 개표 위원이 자기 기기에서 게시판을 받아 부분 복호화한 뒤 제출한다.
+ * 문턱 방식의 위원은 공고된 마감 상태(기록 수와 마지막 체인 해시)와 받은 게시판을 견준 뒤에만 복호화한다 (PROTOCOL.md 10.2절).
+ */
 export async function decrypt(s: Server, sim: Sim, trustee: number, board?: BoardJson) {
-  const shares = trusteeDecrypt(board ?? (await getBoard(s, sim)), trustee, sim.xs[trustee]);
+  const doc = board ?? (await getBoard(s, sim));
+  let announced: { entries: number; head: string } | undefined;
+  if (sim.election.keygen) {
+    const { count, chainHash } = (await http(s, "GET", `/v1/elections/${sim.election.id}/aggregate`)).body;
+    announced = { entries: count, head: chainHash };
+  }
+  const shares = trusteeDecrypt(doc, trustee, sim.xs[trustee], announced);
   return http(s, "POST", `/v1/elections/${sim.election.id}/decryptions`, { trustee, shares });
 }
 

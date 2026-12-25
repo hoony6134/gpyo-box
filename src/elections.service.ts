@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import prismaPkg, { type BoxElection, type Prisma } from "@prisma/client";
 import {
-  aggregateTrusted, chainNext, checkBallot, checkToken, checkTrusteeShares, contestShape, electionKey, genesis, receiptOf, tallyFromAggregate,
+  aggregateTrusted, chainNext, checkBallot, checkToken, checkTrusteeShares, contestShape, electionKey, genesisOf, keyMode, receiptOf, tallyFromAggregate,
   type BoardJson, type ElectionJson, type RistrettoPoint, type ShareJson, type TallyJson,
 } from "gpyo-crypto";
 import { ApiError, badRequest } from "./errors.js";
@@ -78,6 +78,7 @@ export class ElectionsService {
 
   private view(row: BoxElection, submitted: number[]) {
     const election = this.electionOf(row);
+    const key = keyMode(election);
     return {
       election,
       status: statusOf(row),
@@ -85,7 +86,8 @@ export class ElectionsService {
       closesAt: row.closesAt.toISOString(),
       head: { count: row.count, chainHash: row.headHash },
       // held: 개표 기준 확인을 기다리며 복호화를 받지 않는 중 (그럴 때만 싣는다)
-      decryptions: { submitted, required: election.trustees.length, ...(row.decryptionHold ? { held: true } : {}) },
+      // required: 개표에 필요한 조각 수. 전원 방식은 위원 수, 문턱 방식은 t 이고 그때는 위원 수(trustees)를 함께 싣는다
+      decryptions: { submitted, required: key.t, ...(key.mode === "threshold" ? { trustees: key.n } : {}), ...(row.decryptionHold ? { held: true } : {}) },
     };
   }
 
@@ -101,7 +103,7 @@ export class ElectionsService {
       if (!cur) {
         // 복호화 보류는 처음 등록할 때만 정한다. 그 뒤에는 release 로만 풀린다.
         const row = await tx.boxElection.create({
-          data: { id, election: json(election), opensAt, closesAt, headHash: genesis(id), decryptionHold: b.holdDecryptions === true },
+          data: { id, election: json(election), opensAt, closesAt, headHash: genesisOf(election), decryptionHold: b.holdDecryptions === true },
         });
         return this.view(row, []);
       }
@@ -117,7 +119,11 @@ export class ElectionsService {
       if (submitted.length > 0) throw new ApiError(409, "DECRYPTION_STARTED", "복호화 제출이 시작된 뒤에는 선거를 바꿀 수 없습니다.");
       const row = await tx.boxElection.update({
         where: { id },
-        data: { election: json(election), opensAt, closesAt, configVersion: sameElection ? cur.configVersion : cur.configVersion + 1 },
+        // 선거 정보가 바뀌면 체인의 시작값도 다시 정한다 (문턱 방식에서는 키 생성 의식의 기록이 시작값에 들어간다). 이때 표는 아직 없다.
+        data: {
+          election: json(election), opensAt, closesAt, configVersion: sameElection ? cur.configVersion : cur.configVersion + 1,
+          ...(sameElection ? {} : { headHash: genesisOf(election) }),
+        },
       });
       return this.view(row, submitted);
     }, TX);
@@ -254,7 +260,8 @@ export class ElectionsService {
     const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
     const trustee = b.trustee;
     const snap = await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" });
-    const e = snap.board.election, n = e.trustees.length;
+    // required: 전원 방식은 위원 전원(n), 문턱 방식은 아무 t 명
+    const e = snap.board.election, { mode, n, t: required } = keyMode(e);
     this.requireDecryptable(snap.row);
     if (typeof trustee !== "number" || !Number.isInteger(trustee) || trustee < 0 || trustee >= n) throw badRequest("개표 위원 번호가 올바르지 않습니다.");
     const shares = parseShares(e, b.shares);
@@ -262,13 +269,13 @@ export class ElectionsService {
     if (snap.decryptions.some((d) => d.trustee === trustee)) throw already();
     const badProof = () => new ApiError(400, "BAD_PROOF", "부분 복호화의 증명이 올바르지 않습니다.");
 
-    // 증명이 곧 인증이다: 위원의 공개키로, 지금 게시판의 합친 암호문에 대한 조각인지 확인한다.
+    // 증명이 곧 인증이다: 위원의 공개키(문턱 방식은 키 생성 기록에서 나온 그 위원의 검증 키)로, 지금 게시판의 합친 암호문에 대한 조각인지 확인한다.
     const others = new Map(snap.decryptions.map((d) => [d.trustee, d.shares as unknown as ShareJson[][]]));
     let tally: TallyJson | null = null;
-    if (others.size === n - 1) {
-      // 마지막 조각이면 결과를 만들면서 전체를 한 번에 검증한다 (앞선 조각은 받을 때 이미 검증했다).
+    if (others.size >= required - 1) {
+      // 이 조각으로 필요한 수가 차면 결과를 만들면서 전체를 한 번에 검증한다 (앞선 조각은 받을 때 이미 검증했다).
       try {
-        tally = this.tally(snap.board, Array.from({ length: n }, (_, t) => (t === trustee ? shares : others.get(t)!)));
+        tally = this.tally(snap.board, new Map(others).set(trustee, shares));
       } catch {
         throw badProof();
       }
@@ -285,7 +292,7 @@ export class ElectionsService {
         if (before.includes(trustee)) throw already();
         await tx.partialDecryption.create({ data: { electionId: id, trustee, shares: json(shares) } });
         // 밖에서 만든 결과는 그때 본 조각들과 지금 저장된 조각들이 같을 때만 쓴다.
-        if (tally && before.length === n - 1 && before.every((t) => others.has(t))) {
+        if (tally && before.length === others.size && before.every((x) => others.has(x))) {
           await tx.boxElection.update({ where: { id }, data: { tally: json(tally), phase: "TALLIED" } });
         } else tally = null;
         return [...before, trustee].sort((x, y) => x - y);
@@ -295,9 +302,9 @@ export class ElectionsService {
       throw err;
     }
     // 두 위원이 동시에 마지막 조각을 낸 경우: 둘 다 저장만 했으므로 여기서 결과를 만든다.
-    if (!tally && submitted.length === n) await this.finalize(id);
+    if (!tally && submitted.length >= required) await this.finalize(id);
     const row = await this.row(id);
-    return { status: statusOf(row), submitted, required: n };
+    return { status: statusOf(row), submitted, required, ...(mode === "threshold" ? { trustees: n } : {}) };
   }
 
   private requireDecryptable(row: Pick<BoxElection, "phase" | "opensAt" | "closesAt" | "decryptionHold">) {
@@ -322,24 +329,32 @@ export class ElectionsService {
     }
   }
 
-  /** 위원 전원의 조각 [위원][문항][칸] 으로 결과를 만든다. 증명이 하나라도 틀리면 예외. */
-  private tally(board: BoardJson, perTrustee: ShareJson[][][]): TallyJson {
-    const e = board.election;
+  /**
+   * 모인 조각(위원 번호 → [문항][칸])으로 결과를 만든다. 증명이 하나라도 틀리면 예외.
+   * 전원 방식: 위원 전원의 조각을 번호 순서로 놓는다. 문턱 방식: 낸 위원의 번호를 오름차순으로 `trustees` 에 적고 조각도 그 순서로 놓는다
+   * (t 명보다 많이 모였으면 모두 싣고, 실린 조각은 모두 검증한다. PROTOCOL.md 9.6절).
+   */
+  private tally(board: BoardJson, parts: Map<number, ShareJson[][]>): TallyJson {
+    const e = board.election, { mode, n } = keyMode(e);
+    const who = [...parts.keys()].sort((x, y) => x - y);
+    if (mode === "all" && who.length !== n) throw new Error("조각 수");
     const { agg, counted } = aggregateTrusted(e, board.entries);
-    const decryptions = e.contests.map((c, k) => Array.from({ length: contestShape(c).cells }, (_, o) => perTrustee.map((t) => t[k][o])));
-    return { decryptions, counts: tallyFromAggregate(e, agg, decryptions, counted) };
+    const decryptions = e.contests.map((c, k) => Array.from({ length: contestShape(c).cells }, (_, o) => who.map((j) => parts.get(j)![k][o])));
+    if (mode === "all") return { decryptions, counts: tallyFromAggregate(e, agg, decryptions, counted) };
+    return { trustees: who, decryptions, counts: tallyFromAggregate(e, agg, decryptions, counted, who) };
   }
 
-  /** 조각이 모두 모였는데 결과가 없으면 만든다. */
+  /** 필요한 수의 조각이 모였는데 결과가 없으면 만든다. */
   private async finalize(id: string): Promise<void> {
     const snap = await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" });
-    const n = snap.board.election.trustees.length;
-    if (snap.row.phase !== "ACTIVE" || snap.decryptions.length !== n) return;
-    const tally = this.tally(snap.board, snap.decryptions.map((d) => d.shares as unknown as ShareJson[][]));
+    const have = snap.decryptions.map((d) => d.trustee);
+    if (snap.row.phase !== "ACTIVE" || have.length < keyMode(snap.board.election).t) return;
+    const tally = this.tally(snap.board, new Map(snap.decryptions.map((d) => [d.trustee, d.shares as unknown as ShareJson[][]])));
     await this.db.$transaction(async (tx) => {
       const cur = await this.lock(tx, id);
       if (!cur || cur.phase !== "ACTIVE" || cur.count !== snap.row.count || cur.headHash !== snap.row.headHash) return;
-      if ((await this.submitted(id, tx)).length !== n) return;
+      // 그사이 조각이 더 들어왔으면 그 조각을 낸 쪽이 다시 만든다
+      if ((await this.submitted(id, tx)).join() !== have.join()) return;
       await tx.boxElection.update({ where: { id }, data: { tally: json(tally), phase: "TALLIED" } });
     }, TX);
   }

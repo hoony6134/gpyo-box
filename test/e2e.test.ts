@@ -50,7 +50,7 @@ describe("내부 호출 서명", () => {
   it("위원 키 증명이 틀린 선거는 등록되지 않는다", async () => {
     const sim = await makeElection({ contests: [2], revote: false });
     const bad = structuredClone(sim.election);
-    bad.trustees[0].pok.z = bad.trustees[1].pok.z;
+    bad.trustees![0].pok.z = bad.trustees![1].pok.z;
     const r = await register(s, sim, { election: bad });
     assert.equal(r.status, 400);
     assert.equal(r.body.code, "BAD_ELECTION");
