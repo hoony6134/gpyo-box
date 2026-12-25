@@ -1,0 +1,400 @@
+import prismaPkg from "@prisma/client";
+import { castVote, genesis, trusteeDecrypt, verifyBoard, type BoardJson } from "gpyo-crypto";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { close, decrypt, getBoard, http, issue, makeElection, otherKey, pick, register, signed, startServer, vote, WEB_ORIGIN, type Server, type Sim } from "./helpers.js";
+
+const VERIFY_PY = process.env.GPYO_VERIFY ?? join(process.cwd(), "..", "gpyo-verify", "verify.py");
+const outDir = mkdtempSync(join(tmpdir(), "gpyo-box-"));
+
+/** 독립 검증기(파이썬)로 게시판 파일을 검증한다. 검증기가 없으면 건너뛴다(CI 에서는 받아 둔다). */
+function verifyWithPython(t: { skip: (m: string) => void }, board: BoardJson) {
+  if (!existsSync(VERIFY_PY)) return t.skip(`gpyo-verify 가 없습니다: ${VERIFY_PY}`);
+  const file = join(outDir, `${board.election.id}.json`);
+  writeFileSync(file, JSON.stringify(board));
+  const out = execFileSync("python3", ["-I", VERIFY_PY, file], { encoding: "utf8" }); // 종료 코드가 0 이 아니면 예외
+  assert.match(out, /검증 성공/);
+}
+
+let s: Server;
+const db = new prismaPkg.PrismaClient();
+before(async () => { s = await startServer(); });
+after(async () => { await s.app.close(); await db.$disconnect(); });
+
+const path = (sim: Sim, rest = "") => `/v1/elections/${sim.election.id}${rest}`;
+
+describe("내부 호출 서명", () => {
+  it("서명이 없거나 틀리면 401", async () => {
+    const sim = await makeElection({ contests: [2], revote: false });
+    const p = `/internal/elections/${sim.election.id}`, body = { election: sim.election, opensAt: sim.opensAt, closesAt: sim.closesAt };
+    const none = await http(s, "PUT", p, body);
+    assert.equal(none.status, 401);
+    assert.equal(none.body.code, "BAD_SIGNATURE");
+    assert.equal(typeof none.body.message, "string");
+    assert.equal((await signed(s, "PUT", p, body, otherKey.secretKey)).status, 401, "다른 키로 한 서명");
+    assert.equal((await http(s, "PUT", p, body, { "x-gpyo-signature": "zz" })).status, 401, "16진이 아님");
+    // 다른 본문에 한 서명을 붙여 보낸다
+    const ok = await signed(s, "PUT", p, body);
+    assert.equal(ok.status, 200);
+    const stolen = await signed(s, "PUT", p, { ...body, closesAt: new Date(Date.now() + 7200_000).toISOString() }, otherKey.secretKey);
+    assert.equal(stolen.status, 401);
+    // 다른 경로에 한 서명
+    assert.equal((await signed(s, "POST", p + "/seal", undefined, otherKey.secretKey)).status, 401);
+    assert.equal((await http(s, "GET", path(sim))).body.status, "OPEN", "거부된 요청은 아무것도 바꾸지 않는다");
+  });
+
+  it("위원 키 증명이 틀린 선거는 등록되지 않는다", async () => {
+    const sim = await makeElection({ contests: [2], revote: false });
+    const bad = structuredClone(sim.election);
+    bad.trustees[0].pok.z = bad.trustees[1].pok.z;
+    const r = await register(s, sim, { election: bad });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.code, "BAD_ELECTION");
+    assert.equal((await register(s, sim, { opensAt: sim.closesAt, closesAt: sim.opensAt })).status, 400, "시각 순서");
+    assert.equal((await http(s, "GET", path(sim))).status, 404);
+  });
+});
+
+describe("선거 한 번 (재투표 없음)", () => {
+  let sim: Sim;
+  const truth = [[0, 0, 0], [0, 0]];
+  const cast = async (choices: number[]) => {
+    const r = await vote(s, sim, issue(sim), choices);
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    choices.forEach((c, k) => truth[k][c]++);
+    return r;
+  };
+
+  it("등록하면 OPEN 이고 체인은 시작값", async () => {
+    sim = await makeElection({ contests: [3, 2], revote: false });
+    const r = await register(s, sim);
+    assert.equal(r.status, 200);
+    const g = await http(s, "GET", path(sim));
+    assert.equal(g.status, 200);
+    assert.deepEqual(g.body.election, sim.election);
+    assert.equal(g.body.status, "OPEN");
+    assert.equal(g.body.opensAt, sim.opensAt);
+    assert.equal(g.body.closesAt, sim.closesAt);
+    assert.deepEqual(g.body.head, { count: 0, chainHash: genesis(sim.election.id) });
+  });
+
+  it("표를 받고 검증 코드로 찾을 수 있다", async () => {
+    for (let i = 0; i < 6; i++) {
+      const r = await cast([pick(3), pick(2)]);
+      assert.equal(r.body.receipt, r.receipt);
+      assert.equal(r.body.revision, 0);
+      assert.deepEqual(Object.keys(r.body).sort(), ["chainHash", "receipt", "revision"]);
+      const found = await http(s, "GET", path(sim, `/receipts/${r.receipt}`));
+      assert.deepEqual(found.body, { found: true, index: i });
+      const head = (await http(s, "GET", path(sim))).body.head;
+      assert.deepEqual(head, { count: i + 1, chainHash: r.body.chainHash });
+    }
+    assert.deepEqual((await http(s, "GET", path(sim, `/receipts/${"0".repeat(64)}`))).body, { found: false });
+  });
+
+  it("같은 투표권으로 두 번째 표는 409 TOKEN_USED", async () => {
+    const t = issue(sim), c = [pick(3), pick(2)];
+    assert.equal((await vote(s, sim, t, c)).status, 201);
+    c.forEach((x, k) => truth[k][x]++);
+    const again = await vote(s, sim, t, [0, 0]);
+    assert.equal(again.status, 409);
+    assert.equal(again.body.code, "TOKEN_USED");
+  });
+
+  it("투표권 서명이 틀리면 403", async () => {
+    const t = issue(sim);
+    const flipped = t.signature.slice(0, -2) + (t.signature.endsWith("00") ? "01" : "00");
+    const r = await vote(s, sim, { token: t.token, signature: flipped }, [0, 0]);
+    assert.equal(r.status, 403);
+    assert.equal(r.body.code, "BAD_TOKEN");
+    // 다른 선거에서 발급받은 투표권
+    const other = await makeElection({ contests: [3, 2], revote: false });
+    assert.equal((await vote(s, sim, issue(other), [0, 0])).status, 403);
+    // 서명 없는 임의의 토큰
+    assert.equal((await vote(s, sim, { token: "ab".repeat(32), signature: "00".repeat(256) }, [0, 0])).status, 403);
+  });
+
+  it("증명이 틀린 표는 400", async () => {
+    const a = issue(sim), b = issue(sim);
+    const post = (ballot: unknown, t = a) => http(s, "POST", path(sim, "/ballots"), { token: t.token, signature: t.signature, ballot });
+    // 남의 토큰으로 만든 표를 옮겨 붙인다 (문맥이 달라 증명이 맞지 않는다)
+    const copied = await post(castVote(sim.election, b.token, [0, 0]).ballot);
+    assert.equal(copied.status, 400);
+    assert.equal(copied.body.code, "BAD_BALLOT");
+    // 증명의 한 글자를 바꾼다
+    const good = castVote(sim.election, a.token, [1, 1]).ballot;
+    const v = JSON.parse(good);
+    const z: string = v[1][0][2][1];
+    v[1][0][2][1] = z.slice(0, -1) + (z.endsWith("0") ? "1" : "0");
+    assert.equal((await post(JSON.stringify(v))).body.code, "BAD_BALLOT");
+    // 한 칸의 암호문을 다른 칸과 바꾼다 (두 칸을 고른 것처럼 보이게 하려는 시도)
+    const w = JSON.parse(good);
+    w[1][0][0][0] = w[1][0][0][1];
+    assert.equal((await post(JSON.stringify(w))).body.code, "BAD_BALLOT");
+    // 표준 형태가 아닌 직렬화, 문항 수가 다른 표, JSON 이 아닌 값
+    assert.equal((await post(JSON.stringify(JSON.parse(good), null, 1))).body.code, "BAD_BALLOT");
+    assert.equal((await post(JSON.stringify([1, [JSON.parse(good)[1][0]]]))).body.code, "BAD_BALLOT");
+    assert.equal((await post("표")).body.code, "BAD_BALLOT");
+    assert.equal((await post(undefined)).status, 400);
+    assert.equal((await http(s, "POST", path(sim, "/ballots"), "{깨진")).status, 400);
+    // 거부된 뒤에도 투표권은 그대로 쓸 수 있다
+    const ok = await post(good);
+    assert.equal(ok.status, 201);
+    truth[0][1]++; truth[1][1]++;
+  });
+
+  it("동시에 들어온 표도 체인이 이어진다", async () => {
+    const before = (await http(s, "GET", path(sim))).body.head.count;
+    const N = 24;
+    const jobs = Array.from({ length: N }, () => ({ t: issue(sim), c: [pick(3), pick(2)] }));
+    const rs = await Promise.all(jobs.map((j) => vote(s, sim, j.t, j.c)));
+    rs.forEach((r) => assert.equal(r.status, 201, JSON.stringify(r.body)));
+    jobs.forEach((j) => j.c.forEach((x, k) => truth[k][x]++));
+    const board = await getBoard(s, sim);
+    assert.equal(board.entries.length, before + N);
+    assert.equal(new Set(board.entries.map((e) => e.chainHash)).size, before + N);
+    // 같은 투표권을 동시에 여러 번 내도 한 장만 받는다
+    const t = issue(sim);
+    const dup = await Promise.all(Array.from({ length: 6 }, () => vote(s, sim, t, [0, 0])));
+    assert.equal(dup.filter((r) => r.status === 201).length, 1);
+    assert.equal(dup.filter((r) => r.status === 409 && r.body.code === "TOKEN_USED").length, 5);
+    truth[0][0]++; truth[1][0]++;
+  });
+
+  it("마감 전에는 집계 대상·복호화를 받지 않는다", async () => {
+    const a = await http(s, "GET", path(sim, "/aggregate"));
+    assert.equal(a.status, 409);
+    assert.equal(a.body.code, "NOT_CLOSED");
+    const d = await decrypt(s, sim, 0);
+    assert.equal(d.status, 409);
+    assert.equal(d.body.code, "NOT_CLOSED");
+    assert.equal((await getBoard(s, sim)).tally, null);
+  });
+
+  it("표가 들어온 뒤에는 마감 시각만 바꿀 수 있다", async () => {
+    const e2 = { ...sim.election, title: "바뀐 제목" };
+    const r = await register(s, sim, { election: e2 });
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, "ELECTION_LOCKED");
+    assert.equal((await register(s, sim, { opensAt: new Date(Date.now() - 60_000).toISOString() })).status, 409);
+    const later = new Date(Date.now() + 7200_000).toISOString();
+    const ext = await register(s, sim, { closesAt: later });
+    assert.equal(ext.status, 200);
+    assert.equal(ext.body.closesAt, later);
+  });
+
+  it("마감 뒤에는 표를 받지 않는다", async () => {
+    assert.equal((await close(s, sim)).body.status, "CLOSED");
+    const r = await vote(s, sim, issue(sim), [0, 0]);
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, "ELECTION_NOT_OPEN");
+    const head = (await http(s, "GET", path(sim))).body.head;
+    assert.deepEqual((await http(s, "GET", path(sim, "/aggregate"))).body, head);
+  });
+
+  it("복호화 증명을 검증하고, 전원이 내면 결과를 만든다", async () => {
+    const board = await getBoard(s, sim);
+    const post = (body: unknown) => http(s, "POST", path(sim, "/decryptions"), body);
+    const s0 = trusteeDecrypt(board, 0, sim.xs[0]);
+    // 위원 0 의 조각을 위원 1 의 이름으로
+    const wrong = await post({ trustee: 1, shares: s0 });
+    assert.equal(wrong.status, 400);
+    assert.equal(wrong.body.code, "BAD_PROOF");
+    // 조각 값을 바꾼다
+    const forged = structuredClone(s0);
+    forged[0][0].d = s0[0][1].d;
+    assert.equal((await post({ trustee: 0, shares: forged })).body.code, "BAD_PROOF");
+    assert.equal((await post({ trustee: 0, shares: [s0[0]] })).status, 400, "모양이 다름");
+    assert.equal((await post({ trustee: 9, shares: s0 })).status, 400, "없는 위원");
+
+    const r0 = await post({ trustee: 0, shares: s0 });
+    assert.equal(r0.status, 201);
+    assert.deepEqual(r0.body, { status: "CLOSED", submitted: [0], required: 3 });
+    const twice = await post({ trustee: 0, shares: s0 });
+    assert.equal(twice.status, 409);
+    assert.equal(twice.body.code, "ALREADY_SUBMITTED");
+    // 복호화가 시작된 뒤에는 연장할 수 없다
+    assert.equal((await register(s, sim, { closesAt: new Date(Date.now() + 3600_000).toISOString() })).body.code, "DECRYPTION_STARTED");
+
+    assert.deepEqual((await decrypt(s, sim, 2, board)).body, { status: "CLOSED", submitted: [0, 2], required: 3 });
+    assert.equal((await getBoard(s, sim)).tally, null);
+    // 마지막 조각이 틀리면 결과가 만들어지지 않는다
+    assert.equal((await post({ trustee: 1, shares: trusteeDecrypt(board, 1, sim.xs[0]) })).body.code, "BAD_PROOF");
+    assert.equal((await http(s, "GET", path(sim))).body.status, "CLOSED");
+    assert.deepEqual((await decrypt(s, sim, 1, board)).body, { status: "TALLIED", submitted: [0, 1, 2], required: 3 });
+  });
+
+  it("게시판을 gpyo-crypto 와 독립 검증기가 모두 받아들인다", async (t) => {
+    const board = await getBoard(s, sim);
+    assert.equal(board.format, "gpyo-board/v1");
+    assert.deepEqual(board.election, sim.election);
+    assert.deepEqual(verifyBoard(board), truth);
+    assert.deepEqual(board.tally!.counts, truth);
+    assert.equal((await http(s, "GET", path(sim))).body.status, "TALLIED");
+    verifyWithPython(t, board);
+  });
+
+  it("개표한 뒤에는 아무것도 바꿀 수 없다", async () => {
+    assert.equal((await decrypt(s, sim, 0)).body.code, "ALREADY_TALLIED");
+    assert.equal((await register(s, sim)).body.code, "ELECTION_FINISHED");
+    assert.equal((await signed(s, "POST", `/internal/elections/${sim.election.id}/seal`)).body.code, "ALREADY_TALLIED");
+    assert.equal((await vote(s, sim, issue(sim), [0, 0])).body.code, "ELECTION_NOT_OPEN");
+  });
+});
+
+describe("투표 시간", () => {
+  it("시작 전에는 받지 않고, 시작되면 받는다", async () => {
+    const sim = await makeElection({ contests: [2], revote: false, trustees: 1 });
+    const soon = new Date(Date.now() + 3600_000).toISOString(), later = new Date(Date.now() + 7200_000).toISOString();
+    assert.equal((await register(s, sim, { opensAt: soon, closesAt: later })).body.status, "PENDING");
+    const t = issue(sim);
+    const r = await vote(s, sim, t, [0]);
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, "ELECTION_NOT_OPEN");
+    assert.equal((await register(s, sim)).body.status, "OPEN"); // 표가 없으므로 시각을 바꿀 수 있다
+    assert.equal((await vote(s, sim, t, [0])).status, 201);
+  });
+
+  it("끝난 선거는 받지 않는다", async () => {
+    const sim = await makeElection({ contests: [2], revote: false, trustees: 1 });
+    const r0 = await register(s, sim, { opensAt: new Date(Date.now() - 7200_000).toISOString(), closesAt: new Date(Date.now() - 3600_000).toISOString() });
+    assert.equal(r0.body.status, "CLOSED");
+    const r = await vote(s, sim, issue(sim), [1]);
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, "ELECTION_NOT_OPEN");
+    assert.equal((await http(s, "GET", path(sim))).body.head.count, 0);
+  });
+
+  it("없는 선거는 404", async () => {
+    for (const p of ["", "/board", "/aggregate", `/receipts/${"0".repeat(64)}`]) {
+      const r = await http(s, "GET", `/v1/elections/no-such-election${p}`);
+      assert.equal(r.status, 404);
+      assert.equal(r.body.code, "ELECTION_NOT_FOUND");
+    }
+    assert.equal((await http(s, "POST", "/v1/elections/no-such-election/ballots", { token: "ab".repeat(32), signature: "00", ballot: "x" })).status, 404);
+  });
+});
+
+describe("재투표 허용", () => {
+  it("revision 이 1씩 늘고 마지막 표만 집계된다", async (t) => {
+    const sim = await makeElection({ contests: [3], revote: true, trustees: 2 });
+    await register(s, sim);
+    const truth = [0, 0, 0];
+    for (let i = 0; i < 5; i++) {
+      const tok = issue(sim);
+      let c = pick(3);
+      assert.equal((await vote(s, sim, tok, [c])).body.revision, 0);
+      if (i % 2 === 0) {
+        c = (c + 1) % 3;
+        assert.equal((await vote(s, sim, tok, [c])).body.revision, 1);
+        c = (c + 1) % 3;
+        const r = await vote(s, sim, tok, [c]);
+        assert.equal(r.status, 201);
+        assert.equal(r.body.revision, 2);
+      }
+      truth[c]++;
+    }
+    // 같은 투표권으로 동시에 고쳐 내면 revision 이 겹치지 않는다
+    const tok = issue(sim);
+    const rs = await Promise.all(Array.from({ length: 5 }, () => vote(s, sim, tok, [2])));
+    rs.forEach((r) => assert.equal(r.status, 201, JSON.stringify(r.body)));
+    assert.deepEqual(rs.map((r) => r.body.revision).sort(), [0, 1, 2, 3, 4]);
+    truth[2]++;
+
+    await close(s, sim);
+    const board = await getBoard(s, sim);
+    assert.equal(board.entries.length, 5 + 3 * 2 + 5);
+    assert.equal((await decrypt(s, sim, 0, board)).status, 201);
+    assert.equal((await decrypt(s, sim, 1, board)).body.status, "TALLIED");
+    const done = await getBoard(s, sim);
+    assert.deepEqual(verifyBoard(done), [truth]);
+    verifyWithPython(t, done);
+  });
+});
+
+describe("개표 위원이 동시에 제출", () => {
+  it("전원이 한꺼번에 내도 결과가 만들어진다", async (t) => {
+    const sim = await makeElection({ contests: [2, 2], revote: false, trustees: 4 });
+    await register(s, sim);
+    const truth = [[0, 0], [0, 0]];
+    await Promise.all(Array.from({ length: 8 }, async () => {
+      const c = [pick(2), pick(2)];
+      assert.equal((await vote(s, sim, issue(sim), c)).status, 201);
+      c.forEach((x, k) => truth[k][x]++);
+    }));
+    await close(s, sim);
+    const board = await getBoard(s, sim);
+    const rs = await Promise.all([0, 1, 2, 3].map((i) => decrypt(s, sim, i, board)));
+    rs.forEach((r) => assert.equal(r.status, 201, JSON.stringify(r.body)));
+    const g = (await http(s, "GET", path(sim))).body;
+    assert.equal(g.status, "TALLIED");
+    assert.deepEqual(g.decryptions, { submitted: [0, 1, 2, 3], required: 4 });
+    const done = await getBoard(s, sim);
+    assert.deepEqual(verifyBoard(done), truth);
+    verifyWithPython(t, done);
+  });
+
+  it("표가 한 장도 없는 선거도 개표된다", async () => {
+    const sim = await makeElection({ contests: [2], revote: false, trustees: 2 });
+    await register(s, sim);
+    await close(s, sim);
+    assert.equal((await decrypt(s, sim, 0)).status, 201);
+    assert.equal((await decrypt(s, sim, 1)).body.status, "TALLIED");
+    assert.deepEqual(verifyBoard(await getBoard(s, sim)), [[0, 0]]);
+  });
+});
+
+describe("미개표 종결", () => {
+  it("종결하면 복호화와 표를 받지 않고, 받아 둔 조각을 지운다", async () => {
+    const sim = await makeElection({ contests: [2], revote: false, trustees: 2 });
+    await register(s, sim);
+    assert.equal((await vote(s, sim, issue(sim), [1])).status, 201);
+    await close(s, sim);
+    assert.equal((await decrypt(s, sim, 0)).status, 201);
+    assert.equal((await http(s, "POST", `/internal/elections/${sim.election.id}/seal`)).status, 401);
+    const sealed = await signed(s, "POST", `/internal/elections/${sim.election.id}/seal`);
+    assert.equal(sealed.status, 200);
+    assert.equal(sealed.body.status, "SEALED");
+    assert.deepEqual(sealed.body.decryptions, { submitted: [], required: 2 });
+    const d = await decrypt(s, sim, 1);
+    assert.equal(d.status, 409);
+    assert.equal(d.body.code, "SEALED");
+    assert.equal((await vote(s, sim, issue(sim), [0])).status, 409);
+    const board = await getBoard(s, sim);
+    assert.equal(board.entries.length, 1, "암호문은 남는다");
+    assert.equal(board.tally, null);
+    assert.equal(await db.partialDecryption.count({ where: { electionId: sim.election.id } }), 0);
+  });
+});
+
+describe("기록을 남기지 않는다", () => {
+  it("쿠키를 주지 않고, CORS 는 WEB_ORIGIN 만 허용한다", async () => {
+    const sim = await makeElection({ contests: [2], revote: false, trustees: 1 });
+    await register(s, sim);
+    const r = await vote(s, sim, issue(sim), [0]);
+    assert.equal(r.headers.get("set-cookie"), null);
+    assert.equal(r.headers.get("x-powered-by"), null);
+    assert.equal(r.headers.get("access-control-allow-origin"), WEB_ORIGIN);
+    assert.equal(r.headers.get("access-control-allow-credentials"), null);
+    const pre = await fetch(s.url + path(sim, "/ballots"), { method: "OPTIONS", headers: { origin: "https://evil.test", "access-control-request-method": "POST" } });
+    assert.equal(pre.headers.get("access-control-allow-origin"), WEB_ORIGIN, "다른 출처를 되돌려 주지 않는다");
+    assert.equal(pre.headers.get("set-cookie"), null);
+  });
+
+  it("DB 에 시각·주소·식별자 컬럼이 없다", async () => {
+    const cols = await db.$queryRaw<{ table_name: string; column_name: string; data_type: string }[]>`
+      SELECT table_name, column_name, data_type FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name IN ('BoxElection', 'BallotEntry', 'PartialDecryption')`;
+    const names = (t: string) => cols.filter((c) => c.table_name === t).map((c) => c.column_name).sort();
+    assert.deepEqual(names("BallotEntry"), ["ballot", "chainHash", "electionId", "index", "prevHash", "receipt", "revision", "signature", "token"]);
+    assert.deepEqual(names("PartialDecryption"), ["electionId", "shares", "trustee"]);
+    // 시각 컬럼은 선거의 시작·마감 둘뿐이다
+    const timed = cols.filter((c) => /time|date/i.test(c.data_type)).map((c) => `${c.table_name}.${c.column_name}`).sort();
+    assert.deepEqual(timed, ["BoxElection.closesAt", "BoxElection.opensAt"]);
+    assert.equal(cols.some((c) => c.data_type === "inet" || /^(ip.*|.*agent|user.*|student.*|e?mail|sub|.*At)$/i.test(c.column_name) && !/^(opens|closes)At$/.test(c.column_name)), false);
+  });
+});
