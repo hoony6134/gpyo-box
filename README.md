@@ -2,7 +2,6 @@
 
 지표(GIST 학부 전자투표)의 **투표함 + 공개 게시판** 서비스입니다. 암호화된 표를 받아 해시 체인으로 이어 붙이고, 누구나 내려받아 검증할 수 있는 게시판 기록(`gpyo-board/v1`)을 공개합니다. 개표 위원의 부분 복호화를 받아 증명을 확인한 뒤 합계를 만듭니다. 개별 표는 복호화하지 않습니다.
 
-- HTTP 규약: `gpyo-docs/API.md` 의 "공통", "gpyo-api → gpyo-box", "gpyo-box"
 - 암호 규약과 기록 형식: `gpyo-crypto/PROTOCOL.md`. 암호 계산은 모두 `gpyo-crypto` 의 함수를 씁니다.
 - NestJS + Prisma 6 + PostgreSQL, Node 22 (ESM)
 
