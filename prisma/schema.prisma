@@ -31,6 +31,8 @@ model BoxElection {
   count         Int      @default(0) // 게시판 기록 수
   headHash      String // 체인의 마지막 값. 기록이 없으면 시작값
   tally         Json? // gpyo-crypto 의 TallyJson. 개표 전에는 null
+  /// 개표 기준이 있는 선거: gpyo-api 가 기준 충족을 확인해 풀어 줄 때까지 부분 복호화를 받지 않는다
+  decryptionHold Boolean @default(false)
 
   entries     BallotEntry[]
   decryptions PartialDecryption[]

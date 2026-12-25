@@ -20,6 +20,12 @@ export class InternalController {
     return this.elections.register(id(eid), body);
   }
 
+  @Post("release")
+  @HttpCode(200)
+  release(@Param("id") eid: string) {
+    return this.elections.release(id(eid));
+  }
+
   @Post("seal")
   @HttpCode(200)
   seal(@Param("id") eid: string) {

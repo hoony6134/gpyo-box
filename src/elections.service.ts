@@ -84,7 +84,8 @@ export class ElectionsService {
       opensAt: row.opensAt.toISOString(),
       closesAt: row.closesAt.toISOString(),
       head: { count: row.count, chainHash: row.headHash },
-      decryptions: { submitted, required: election.trustees.length },
+      // held: 개표 기준 확인을 기다리며 복호화를 받지 않는 중 (그럴 때만 싣는다)
+      decryptions: { submitted, required: election.trustees.length, ...(row.decryptionHold ? { held: true } : {}) },
     };
   }
 
@@ -98,7 +99,10 @@ export class ElectionsService {
     return this.db.$transaction(async (tx) => {
       const cur = await this.lock(tx, id);
       if (!cur) {
-        const row = await tx.boxElection.create({ data: { id, election: json(election), opensAt, closesAt, headHash: genesis(id) } });
+        // 복호화 보류는 처음 등록할 때만 정한다. 그 뒤에는 release 로만 풀린다.
+        const row = await tx.boxElection.create({
+          data: { id, election: json(election), opensAt, closesAt, headHash: genesis(id), decryptionHold: b.holdDecryptions === true },
+        });
         return this.view(row, []);
       }
       if (cur.phase !== "ACTIVE") throw new ApiError(409, "ELECTION_FINISHED", "개표했거나 종결한 선거는 바꿀 수 없습니다.");
@@ -128,6 +132,19 @@ export class ElectionsService {
       await tx.partialDecryption.deleteMany({ where: { electionId: id } });
       const row = cur.phase === "SEALED" ? cur : await tx.boxElection.update({ where: { id }, data: { phase: "SEALED" } });
       return this.view(row, []);
+    }, TX);
+  }
+
+  /** 개표 기준을 충족했다는 gpyo-api 의 확인. 이때부터 부분 복호화를 받는다. 여러 번 불러도 된다. */
+  async release(id: string) {
+    return this.db.$transaction(async (tx) => {
+      const cur = await this.lock(tx, id);
+      if (!cur) throw notFound();
+      const st = statusOf(cur);
+      if (st === "SEALED") throw new ApiError(409, "SEALED", "미개표로 종결한 선거입니다. 복호화를 받지 않습니다.");
+      if (st === "PENDING" || st === "OPEN") throw new ApiError(409, "NOT_CLOSED", "투표가 끝난 뒤에만 복호화를 열 수 있습니다.");
+      const row = cur.decryptionHold ? await tx.boxElection.update({ where: { id }, data: { decryptionHold: false } }) : cur;
+      return this.view(row, await this.submitted(id, tx));
     }, TX);
   }
 
@@ -283,11 +300,13 @@ export class ElectionsService {
     return { status: statusOf(row), submitted, required: n };
   }
 
-  private requireDecryptable(row: Pick<BoxElection, "phase" | "opensAt" | "closesAt">) {
+  private requireDecryptable(row: Pick<BoxElection, "phase" | "opensAt" | "closesAt" | "decryptionHold">) {
     const st = statusOf(row);
     if (st === "SEALED") throw new ApiError(409, "SEALED", "미개표로 종결한 선거입니다. 복호화를 받지 않습니다.");
     if (st === "TALLIED") throw new ApiError(409, "ALREADY_TALLIED", "이미 개표한 선거입니다.");
     if (st !== "CLOSED") throw new ApiError(409, "NOT_CLOSED", "투표가 끝난 뒤에만 제출할 수 있습니다.");
+    // 개표 기준에 못 미친 선거의 표는 열지 않는다. 기준 충족은 선거인 수를 아는 gpyo-api 가 확인한다.
+    if (row.decryptionHold) throw new ApiError(409, "DECRYPTION_HELD", "개표 기준 확인을 기다리고 있습니다. 아직 복호화를 받지 않습니다.");
   }
 
   // 표는 받을 때 서명·증명을 모두 확인했으므로, 개표에서는 저장된 표를 그대로 합친다.
