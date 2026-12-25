@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, HttpCode, Param, Post } from "@nestjs/common";
+import { Body, Controller, Get, Header, HttpCode, Param, Post, Query } from "@nestjs/common";
 import { ElectionsService } from "./elections.service.js";
 import { ApiError } from "./errors.js";
 import { isElectionId } from "./validate.js";
@@ -31,9 +31,12 @@ export class PublicController {
     return this.elections.receipt(id(eid), receipt);
   }
 
+  /** `?from=N` 을 붙이면 N 번째 기록부터 한 쪽만 준다 (`page.next` 로 이어 받는다). 없으면 전체를 한 번에 준다. */
   @Get("board")
-  board(@Param("id") eid: string) {
-    return this.elections.board(id(eid));
+  board(@Param("id") eid: string, @Query("from") from?: string) {
+    if (from === undefined) return this.elections.board(id(eid));
+    if (!/^\d{1,9}$/.test(from)) throw new ApiError(400, "BAD_REQUEST", "from 은 0 이상의 정수여야 합니다.");
+    return this.elections.boardPage(id(eid), Number(from));
   }
 
   @Get("aggregate")

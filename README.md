@@ -23,7 +23,7 @@
 | GET | `/v1/elections/:id` | 선거 정보, 상태, 체인의 머리, 복호화 제출 현황 |
 | POST | `/v1/elections/:id/ballots` | `{ token, signature, ballot }` → `{ receipt, revision, chainHash }` |
 | GET | `/v1/elections/:id/receipts/:receipt` | `{ found, index? }` |
-| GET | `/v1/elections/:id/board` | 게시판 기록 전체 (`BoardJson`) |
+| GET | `/v1/elections/:id/board` | 게시판 기록 전체 (`BoardJson`). `?from=N` 을 붙이면 N 번째 기록부터 한 쪽만 주고 `page: { from, next, count, chainHash }` 를 덧붙입니다 |
 | GET | `/v1/elections/:id/aggregate` | 마감 후 `{ count, chainHash }` |
 | POST | `/v1/elections/:id/decryptions` | `{ trustee, shares }` 부분 복호화 제출 |
 | PUT | `/internal/elections/:id` | (gpyo-api) 선거 등록·마감 시각 변경 |
@@ -33,6 +33,9 @@
 
 - 표 제출은 선거 행 잠금(`SELECT … FOR UPDATE`)으로 선거마다 한 줄로 처리해 체인이 갈라지지 않습니다. 서명·증명 검증은 잠금 밖에서 합니다.
 - `/internal/…` 은 `X-Gpyo-Signature`(Ed25519, 16진)로 인증합니다. 서명 대상은 `<메서드> <경로>\n<본문 그대로>` 입니다.
+- 순위 선택 문항(`type: "ranked"`)은 순위 조합마다 한 칸을 씁니다. 표의 증명과 복호화 조각은 조합 수(후보 k명, 2순위까지면 k²칸, 기권 허용이면 +1)만큼 받습니다. 탈락·이양 계산은 여기서 하지 않고, 조합별 표 수(`tally.counts`)에서 누구나 다시 계산합니다.
+- 표 한 장은 20만 자까지 받습니다. 표의 길이는 칸 수로 정해지므로(칸마다 410자) 이 상한을 넘게 되는 선거는 등록할 때 `BAD_ELECTION` 으로 거부합니다(모든 문항의 칸을 합쳐 약 480칸).
+- 게시판 전체는 표가 많으면 서버리스 함수의 응답 상한(4.5 MB)을 넘습니다. 그래서 `?from=` 으로 나눠 받는 길을 두었고, 한 쪽은 약 3 MB 입니다(`BOARD_PAGE_CHARS`). `page.next` 가 `null` 이 될 때까지 이어 받아 `entries` 를 붙이면 전체와 같습니다.
 - 복호화 제출은 증명이 곧 인증입니다. 위원의 공개키와 게시판의 합친 암호문으로 검증하며, 전원이 내면 `assembleTally` 로 결과를 만들어 게시판에 넣습니다.
 
 ## 환경 변수
