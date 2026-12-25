@@ -1,0 +1,46 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: gpyo_box_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      BOX_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/gpyo_box_test
+    steps:
+      # gpyo-crypto 는 당분간 file:../gpyo-crypto 의존성이라 옆 디렉터리에 함께 받는다.
+      - uses: actions/checkout@v4
+        with: { path: gpyo-box }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ github.repository_owner }}/gpyo-crypto", path: gpyo-crypto }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ github.repository_owner }}/gpyo-verify", path: gpyo-verify }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: build gpyo-crypto
+        working-directory: gpyo-crypto
+        run: npm ci && npm run build
+      - working-directory: gpyo-box
+        run: npm ci
+      - working-directory: gpyo-box
+        run: npx prisma generate
+      - working-directory: gpyo-box
+        run: npm run lint
+      - working-directory: gpyo-box
+        run: npm run typecheck
+      - working-directory: gpyo-box
+        run: npm run build
+      - working-directory: gpyo-box
+        run: npx prisma migrate deploy
+      - working-directory: gpyo-box
+        run: npm test
