@@ -1,18 +1,28 @@
 import { Injectable } from "@nestjs/common";
 import prismaPkg, { type BoxElection, type Prisma } from "@prisma/client";
 import {
-  aggregateTrusted, chainNext, checkBallot, checkToken, checkTrusteeShares, electionKey, genesis, receiptOf, tallyFromAggregate,
+  aggregateTrusted, chainNext, checkBallot, checkToken, checkTrusteeShares, contestShape, electionKey, genesis, receiptOf, tallyFromAggregate,
   type BoardJson, type ElectionJson, type RistrettoPoint, type ShareJson, type TallyJson,
 } from "gpyo-crypto";
 import { ApiError, badRequest } from "./errors.js";
 import { PrismaService } from "./prisma.service.js";
-import { isHex, isToken, normalizeElection, parseShares, parseTime } from "./validate.js";
+import { ballotChars, isHex, isToken, MAX_BALLOT_CHARS, normalizeElection, parseShares, parseTime } from "./validate.js";
 
 type Tx = Prisma.TransactionClient;
 export type BoxStatus = "PENDING" | "OPEN" | "CLOSED" | "TALLIED" | "SEALED";
 
 const TX = { maxWait: 15_000, timeout: 20_000 };
-const MAX_BALLOT_CHARS = 200_000;
+/**
+ * 게시판을 나눠 줄 때 한 번에 싣는 분량(글자 수). 서버리스 함수의 응답 크기 상한(4.5 MB)보다 넉넉히 작게 둔다.
+ * BOARD_PAGE_CHARS 로 바꿀 수 있다.
+ */
+const PAGE_CHARS = 3_000_000;
+const pageChars = () => {
+  const n = Number(process.env.BOARD_PAGE_CHARS);
+  return Number.isInteger(n) && n > 0 ? n : PAGE_CHARS;
+};
+/** 기록 한 줄에서 표를 뺀 나머지(토큰, 서명, 검증 코드, 체인 값, 구두점)의 넉넉한 길이 */
+const ENTRY_OVERHEAD = 1_000;
 const json = (v: unknown) => v as Prisma.InputJsonValue;
 
 const notFound = () => new ApiError(404, "ELECTION_NOT_FOUND", "선거를 찾을 수 없습니다.");
@@ -195,6 +205,27 @@ export class ElectionsService {
     return (await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" })).board;
   }
 
+  /**
+   * 게시판을 `from` 번째 기록부터 한 쪽만 준다. 표가 많으면 게시판 전체가 한 응답에 들어가지 않기 때문이다.
+   * 표의 길이는 선거 설정으로 정해지므로 한 쪽에 싣는 기록 수도 미리 정해진다. `page.next` 가 null 이 될 때까지 이어 받는다.
+   * 게시판은 덧붙이기만 하므로 이어 받는 사이에 표가 들어와도 앞쪽은 바뀌지 않는다. 받은 쪽은 체인으로 이어 붙인 결과를 확인한다.
+   */
+  async boardPage(id: string, from: number): Promise<BoardJson & { page: { from: number; next: number | null; count: number; chainHash: string } }> {
+    return this.db.$transaction(async (tx) => {
+      const row = await tx.boxElection.findUnique({ where: { id } });
+      if (!row) throw notFound();
+      const election = this.electionOf(row), tally = (row.tally as TallyJson | null) ?? null;
+      const room = pageChars() - (tally ? JSON.stringify(tally).length : 0);
+      const take = Math.max(1, Math.floor(room / (ballotChars(election) + ENTRY_OVERHEAD)));
+      const entries = await tx.ballotEntry.findMany({
+        where: { electionId: id, index: { gte: from } }, orderBy: { index: "asc" }, take,
+        select: { token: true, signature: true, revision: true, ballot: true, receipt: true, chainHash: true },
+      });
+      const next = from + entries.length < row.count ? from + entries.length : null;
+      return { format: "gpyo-board/v1" as const, election, entries, tally, page: { from, next, count: row.count, chainHash: row.headHash } };
+    }, { ...TX, isolationLevel: "RepeatableRead" });
+  }
+
   async aggregate(id: string): Promise<{ count: number; chainHash: string }> {
     const row = await this.row(id);
     const st = statusOf(row);
@@ -272,11 +303,11 @@ export class ElectionsService {
     }
   }
 
-  /** 위원 전원의 조각 [위원][문항][선택지] 으로 결과를 만든다. 증명이 하나라도 틀리면 예외. */
+  /** 위원 전원의 조각 [위원][문항][칸] 으로 결과를 만든다. 증명이 하나라도 틀리면 예외. */
   private tally(board: BoardJson, perTrustee: ShareJson[][][]): TallyJson {
     const e = board.election;
     const { agg, counted } = aggregateTrusted(e, board.entries);
-    const decryptions = e.contests.map((c, k) => c.options.map((_, o) => perTrustee.map((t) => t[k][o])));
+    const decryptions = e.contests.map((c, k) => Array.from({ length: contestShape(c).cells }, (_, o) => perTrustee.map((t) => t[k][o])));
     return { decryptions, counts: tallyFromAggregate(e, agg, decryptions, counted) };
   }
 

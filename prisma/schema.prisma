@@ -59,7 +59,7 @@ model PartialDecryption {
   electionId String
   election   BoxElection @relation(fields: [electionId], references: [id])
   trustee    Int
-  shares     Json // ShareJson[문항][선택지]
+  shares     Json // ShareJson[문항][칸] (칸: 단일 선택은 선택지, 순위 선택은 순위 조합)
 
   @@id([electionId, trustee])
 }

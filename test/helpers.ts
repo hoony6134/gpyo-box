@@ -1,7 +1,7 @@
 // 시험 도우미: gpyo-api(선거 등록·투표권 발급), 유권자의 브라우저, 개표 위원의 역할을 gpyo-crypto 로 흉내 낸다.
 import { ed25519 } from "@noble/curves/ed25519.js";
 import type { NestExpressApplication } from "@nestjs/platform-express";
-import { castVote, issuerKey, newToken, token as tk, tokenMessage, trusteeDecrypt, trusteeKeygen, type BoardJson, type ElectionJson } from "gpyo-crypto";
+import { castVote, issuerKey, newToken, token as tk, tokenMessage, trusteeDecrypt, trusteeKeygen, type BoardJson, type Choice, type ContestJson, type ElectionJson } from "gpyo-crypto";
 import type { AddressInfo } from "node:net";
 import { createApp } from "../src/app.js";
 import { signedMessage } from "../src/internal.guard.js";
@@ -48,13 +48,19 @@ export type Sim = {
 };
 
 let seq = 0;
-export async function makeElection(o: { contests: number[]; revote: boolean; trustees?: number }): Promise<Sim> {
+/** 문항: 숫자면 선택지가 그만큼인 단일 선택, 객체면 선택지 수 `n` 과 그 밖의 문항 설정(순위 선택 등) */
+export type ContestSpec = number | ({ n: number } & Omit<ContestJson, "options" | "title">);
+
+export async function makeElection(o: { contests: ContestSpec[]; revote: boolean; trustees?: number }): Promise<Sim> {
   const id = `t${Date.now().toString(36)}-${seq++}-${hex(crypto.getRandomValues(new Uint8Array(4)))}`;
   const sk = await tk.generateIssuerKey(2048);
   const keys = Array.from({ length: o.trustees ?? 3 }, (_, i) => trusteeKeygen(id, i));
   const election: ElectionJson = {
     id, title: "시험 선거", allowRevote: o.revote,
-    contests: o.contests.map((n, k) => ({ title: `문항 ${k + 1}`, options: Array.from({ length: n }, (_, i) => `선택지 ${i + 1}`) })),
+    contests: o.contests.map((c, k) => {
+      const { n, ...rest } = typeof c === "number" ? { n: c } : c;
+      return { title: `문항 ${k + 1}`, options: Array.from({ length: n }, (_, i) => `선택지 ${i + 1}`), ...rest };
+    }),
     issuerKey: { n: sk.n.toString(16), e: sk.e.toString(16) },
     trustees: keys.map((k) => k.pub),
   };
@@ -74,12 +80,25 @@ export function issue(sim: Sim): { token: string; signature: string } {
   return { token, signature: hex(tk.finalize(pk, msg, tk.blindSign(sim.sk, blinded), inv)) };
 }
 
-export function vote(s: Server, sim: Sim, t: { token: string; signature: string }, choices: number[]) {
+export function vote(s: Server, sim: Sim, t: { token: string; signature: string }, choices: Choice[]) {
   const v = castVote(sim.election, t.token, choices);
   return http(s, "POST", `/v1/elections/${sim.election.id}/ballots`, { token: t.token, signature: t.signature, ballot: v.ballot }).then((r) => ({ ...r, receipt: v.receipt }));
 }
 
 export const getBoard = async (s: Server, sim: Sim): Promise<BoardJson> => (await http(s, "GET", `/v1/elections/${sim.election.id}/board`)).body;
+
+/** 게시판을 쪽으로 나눠 받아 이어 붙인다 (`?from=`). 받은 쪽 수도 함께 돌려준다. */
+export async function getBoardPaged(s: Server, sim: Sim): Promise<{ board: BoardJson; pages: number }> {
+  let from: number | null = 0, pages = 0, board: BoardJson | null = null;
+  while (from !== null) {
+    const r: Res = await http(s, "GET", `/v1/elections/${sim.election.id}/board?from=${from}`);
+    if (r.status !== 200) throw new Error(`board page ${from}: ${r.status}`);
+    const { page, ...rest } = r.body;
+    board = board ? { ...rest, entries: [...board.entries, ...rest.entries] } : rest;
+    from = page.next; pages++;
+  }
+  return { board: board!, pages };
+}
 
 /** 개표 위원이 자기 기기에서 게시판을 받아 부분 복호화한 뒤 제출한다. */
 export async function decrypt(s: Server, sim: Sim, trustee: number, board?: BoardJson) {
