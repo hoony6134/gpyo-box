@@ -1,0 +1,65 @@
+// 지표 — 투표함 + 공개 게시판 서비스 (gpyo-box)
+// 다른 사업자, 다른 도메인, 다른 DB 에 둔다. 세션·쿠키가 없다.
+// 이 DB에는 사용자 식별자(sub, 학번, 메일, IP, User-Agent)를 저장하는 컬럼이 없어야 한다.
+// 제출 시각도 저장하지 않는다. 발급 시각과 맞춰 보면 누구의 표인지 좁혀지기 때문이다.
+// 그래서 어떤 모델에도 createdAt / updatedAt 을 두지 않는다.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("BOX_DATABASE_URL")
+}
+
+/// 저장하는 단계. 공개 상태(PENDING/OPEN/CLOSED)는 opensAt·closesAt 과 현재 시각으로 계산한다.
+enum BoxPhase {
+  ACTIVE
+  TALLIED // 합계 복호화와 증명 공개됨
+  SEALED // 미개표 종결. 암호문은 보존, 복호화 조각은 받지 않는다
+}
+
+/// gpyo-api 가 확정 시점에 서명해 넘겨주는 공개 정보의 사본
+model BoxElection {
+  id            String   @id // gpyo-api 의 Election.id 와 같은 값
+  election      Json // gpyo-crypto 의 ElectionJson (문항, 발급 공개키, 위원 공개키와 증명, 재투표 여부)
+  configVersion Int      @default(1) // election 이 바뀔 때마다 1 증가. 표가 들어온 뒤에는 바뀌지 않는다
+  opensAt       DateTime
+  closesAt      DateTime // 연장되면 갱신
+  phase         BoxPhase @default(ACTIVE)
+  count         Int      @default(0) // 게시판 기록 수
+  headHash      String // 체인의 마지막 값. 기록이 없으면 시작값
+  tally         Json? // gpyo-crypto 의 TallyJson. 개표 전에는 null
+
+  entries     BallotEntry[]
+  decryptions PartialDecryption[]
+}
+
+/// 공개 게시판의 한 줄. 지우거나 고치지 않는다. 시각 컬럼이 없다.
+model BallotEntry {
+  electionId String
+  election   BoxElection @relation(fields: [electionId], references: [id])
+  index      Int // 선거 안에서 받은 순서 (0부터)
+  token      String // 브라우저가 만든 무작위 값(16진). 발급 서비스는 가려진 값만 봤다
+  signature  String // 발급 서비스의 서명 (RFC 9474), 16진
+  revision   Int // 재투표 허용 시 같은 토큰의 마지막 revision 만 집계
+  ballot     String // 표 문자열. 증명이 틀리면 받지 않는다
+  receipt    String // SHA-256(ballot) = 검증 코드
+  prevHash   String
+  chainHash  String // SHA-256(prevHash|token|revision|receipt)
+
+  @@id([electionId, index])
+  @@unique([electionId, token, revision])
+  @@index([electionId, receipt])
+}
+
+/// 합친 암호문에 대한 위원별 부분 복호화와 증명. 개별 표는 복호화하지 않는다. 복호화 키는 받지 않는다.
+model PartialDecryption {
+  electionId String
+  election   BoxElection @relation(fields: [electionId], references: [id])
+  trustee    Int
+  shares     Json // ShareJson[문항][선택지]
+
+  @@id([electionId, trustee])
+}
