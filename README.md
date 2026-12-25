@@ -28,6 +28,7 @@
 | POST | `/v1/elections/:id/decryptions` | `{ trustee, shares }` 부분 복호화 제출 |
 | PUT | `/internal/elections/:id` | (gpyo-api) 선거 등록·마감 시각 변경 |
 | POST | `/internal/elections/:id/seal` | (gpyo-api) 미개표 종결 |
+| POST | `/internal/elections/:id/release` | (gpyo-api) 개표 기준 충족을 확인한 뒤 부분 복호화 제출을 엶 |
 
 오류는 `{ "code": "…", "message": "…" }` 입니다.
 
