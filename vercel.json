@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "npm run build",
+  "buildCommand": "prisma migrate deploy && npm run build",
   "functions": {
     "api/index.ts": { "includeFiles": "{dist/**,node_modules/.prisma/client/**,prisma/schema.prisma}", "maxDuration": 60 }
   },
