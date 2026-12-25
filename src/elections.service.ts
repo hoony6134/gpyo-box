@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import prismaPkg, { type BoxElection, type Prisma } from "@prisma/client";
 import {
-  aggregateBoard, assembleTally, chainNext, checkBallot, checkToken, decCtx, electionKey, genesis, receiptOf, ristretto, scheme,
+  aggregateTrusted, chainNext, checkBallot, checkToken, checkTrusteeShares, electionKey, genesis, receiptOf, tallyFromAggregate,
   type BoardJson, type ElectionJson, type RistrettoPoint, type ShareJson, type TallyJson,
 } from "gpyo-crypto";
 import { ApiError, badRequest } from "./errors.js";
@@ -11,7 +11,6 @@ import { isHex, isToken, normalizeElection, parseShares, parseTime } from "./val
 type Tx = Prisma.TransactionClient;
 export type BoxStatus = "PENDING" | "OPEN" | "CLOSED" | "TALLIED" | "SEALED";
 
-const S = scheme(ristretto);
 const TX = { maxWait: 15_000, timeout: 20_000 };
 const MAX_BALLOT_CHARS = 200_000;
 const json = (v: unknown) => v as Prisma.InputJsonValue;
@@ -221,7 +220,7 @@ export class ElectionsService {
     if (others.size === n - 1) {
       // 마지막 조각이면 결과를 만들면서 전체를 한 번에 검증한다 (앞선 조각은 받을 때 이미 검증했다).
       try {
-        tally = assembleTally(snap.board, Array.from({ length: n }, (_, t) => (t === trustee ? shares : others.get(t)!)));
+        tally = this.tally(snap.board, Array.from({ length: n }, (_, t) => (t === trustee ? shares : others.get(t)!)));
       } catch {
         throw badProof();
       }
@@ -260,25 +259,25 @@ export class ElectionsService {
     if (st !== "CLOSED") throw new ApiError(409, "NOT_CLOSED", "투표가 끝난 뒤에만 제출할 수 있습니다.");
   }
 
+  // 표는 받을 때 서명·증명을 모두 확인했으므로, 개표에서는 저장된 표를 그대로 합친다.
+  // 게시판 전체를 다시 검증하지 않아 표 수에 비례하는 시간이 크게 줄어든다. (전체 재검증은 누구나 verifyBoard 로 한다)
+
   /** 위원 한 명의 조각이 합친 암호문에 대한 올바른 부분 복호화인지 (PROTOCOL.md 5절) */
   private verifyShares(board: BoardJson, trustee: number, shares: ShareJson[][]): boolean {
     try {
-      const hi = electionKey(board.election).hs[trustee];
-      const scalar = (s: string) => {
-        const x = BigInt("0x" + s);
-        if (x >= ristretto.q) throw new Error("scalar");
-        return x;
-      };
-      return aggregateBoard(board).every((rowCts, k) => rowCts.every((ct, o) => {
-        const s = shares[k][o];
-        return S.verifyShare(decCtx(board.election.id, k, o, trustee), hi, ct, {
-          d: ristretto.dec(Buffer.from(s.d, "hex")),
-          proof: { c: scalar(s.proof.c), z: scalar(s.proof.z) },
-        });
-      }));
+      checkTrusteeShares(board.election, aggregateTrusted(board.election, board.entries).agg, trustee, shares);
+      return true;
     } catch {
       return false;
     }
+  }
+
+  /** 위원 전원의 조각 [위원][문항][선택지] 으로 결과를 만든다. 증명이 하나라도 틀리면 예외. */
+  private tally(board: BoardJson, perTrustee: ShareJson[][][]): TallyJson {
+    const e = board.election;
+    const { agg, counted } = aggregateTrusted(e, board.entries);
+    const decryptions = e.contests.map((c, k) => c.options.map((_, o) => perTrustee.map((t) => t[k][o])));
+    return { decryptions, counts: tallyFromAggregate(e, agg, decryptions, counted) };
   }
 
   /** 조각이 모두 모였는데 결과가 없으면 만든다. */
@@ -286,7 +285,7 @@ export class ElectionsService {
     const snap = await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" });
     const n = snap.board.election.trustees.length;
     if (snap.row.phase !== "ACTIVE" || snap.decryptions.length !== n) return;
-    const tally = assembleTally(snap.board, snap.decryptions.map((d) => d.shares as unknown as ShareJson[][]));
+    const tally = this.tally(snap.board, snap.decryptions.map((d) => d.shares as unknown as ShareJson[][]));
     await this.db.$transaction(async (tx) => {
       const cur = await this.lock(tx, id);
       if (!cur || cur.phase !== "ACTIVE" || cur.count !== snap.row.count || cur.headHash !== snap.row.headHash) return;
