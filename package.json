@@ -1,7 +1,7 @@
 {
   "name": "gpyo-box",
   "version": "0.1.0",
-  "description": "지표 — 투표함과 공개 게시판",
+  "description": "전자투표시스템 — 투표함과 공개 게시판",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
