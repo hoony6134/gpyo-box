@@ -281,11 +281,21 @@ export class ElectionsService {
     if (used >= maxRevisions()) throw revisionLimit();
   }
 
-  async receipt(id: string, receipt: string): Promise<{ found: boolean; index?: number }> {
+  /**
+   * 검증 코드로 기록을 찾는다. 기록이 있다는 것만으로는 그 표가 집계된다는 뜻이 아니다: 같은 투표권으로 그 뒤에 다른 표가 기록됐으면
+   * (재투표) 마지막 표만 집계된다. 그래서 그 기록의 revision 과, 뒤의 표로 대체됐는지(superseded)를 함께 알려 준다.
+   * 모두 공개 게시판에서 누구나 계산할 수 있는 값이고, 투표권이나 대체한 표의 검증 코드는 싣지 않는다.
+   */
+  async receipt(id: string, receipt: string): Promise<{ found: false } | { found: true; index: number; revision: number; superseded: boolean }> {
     await this.row(id);
     if (typeof receipt !== "string" || !/^[0-9a-f]{64}$/.test(receipt)) return { found: false };
-    const en = await this.db.ballotEntry.findFirst({ where: { electionId: id, receipt }, orderBy: { index: "asc" }, select: { index: true } });
-    return en ? { found: true, index: en.index } : { found: false };
+    const en = await this.db.ballotEntry.findFirst({
+      where: { electionId: id, receipt }, orderBy: { index: "asc" }, select: { index: true, revision: true, token: true },
+    });
+    if (!en) return { found: false };
+    // 집계되는 것은 그 투표권의 마지막 revision 이다. 그 표의 검증 코드가 이것과 다르면 대체된 것이다.
+    const last = await this.db.ballotEntry.findFirst({ where: { electionId: id, token: en.token }, orderBy: { revision: "desc" }, select: { receipt: true } });
+    return { found: true, index: en.index, revision: en.revision, superseded: last !== null && last.receipt !== receipt };
   }
 
   private async snapshot(id: string, client: Tx | PrismaService = this.db) {

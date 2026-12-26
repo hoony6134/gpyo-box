@@ -22,7 +22,7 @@
 |---|---|---|
 | GET | `/v1/elections/:id` | 선거 정보, 상태, 체인의 머리, 복호화 제출 현황 (`decryptions: { submitted, required }`. 문턱 방식이면 `required` 는 t 이고 위원 수 `trustees` 가 함께 옵니다) |
 | POST | `/v1/elections/:id/ballots` | `{ token, signature, ballot }` → `{ receipt, revision, chainHash }` |
-| GET | `/v1/elections/:id/receipts/:receipt` | `{ found, index? }` |
+| GET | `/v1/elections/:id/receipts/:receipt` | `{ found: false }` 또는 `{ found: true, index, revision, superseded }`. `superseded` 가 `true` 면 같은 투표권으로 그 뒤에 다른 표가 기록되어 이 표는 집계되지 않습니다 |
 | GET | `/v1/elections/:id/board` | 게시판 기록 전체 (`BoardJson`). `?from=N` 을 붙이면 N 번째 기록부터 한 쪽만 주고 `page: { from, next, count, chainHash }` 를 덧붙입니다 |
 | GET | `/v1/elections/:id/aggregate` | 마감 후 `{ count, chainHash }` |
 | POST | `/v1/elections/:id/decryptions` | `{ trustee, shares }` 부분 복호화 제출 |

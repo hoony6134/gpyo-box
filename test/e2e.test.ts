@@ -117,7 +117,7 @@ describe("선거 한 번 (재투표 없음)", () => {
       assert.equal(r.body.revision, 0);
       assert.deepEqual(Object.keys(r.body).sort(), ["chainHash", "receipt", "revision"]);
       const found = await http(s, "GET", path(sim, `/receipts/${r.receipt}`));
-      assert.deepEqual(found.body, { found: true, index: i });
+      assert.deepEqual(found.body, { found: true, index: i, revision: 0, superseded: false });
       const head = (await http(s, "GET", path(sim))).body.head;
       assert.deepEqual(head, { count: i + 1, chainHash: r.body.chainHash });
     }
@@ -435,6 +435,12 @@ describe("재투표 허용", () => {
     assert.equal(again.status, 200);
     assert.equal(again.body.revision, 0);
     assert.equal((await http(s, "GET", path(sim))).body.head.count, 5);
+    // 검증 코드 조회는 그 표가 뒤의 표로 대체됐는지도 알려 준다
+    const receiptOf = async (r: string) => (await http(s, "GET", path(sim, `/receipts/${r}`))).body;
+    assert.deepEqual(await receiptOf(first.receipt), { found: true, index: 0, revision: 0, superseded: true });
+    const board5 = await getBoard(s, sim);
+    assert.deepEqual(await receiptOf(board5.entries[3].receipt), { found: true, index: 3, revision: 3, superseded: true });
+    assert.deepEqual(await receiptOf(board5.entries[4].receipt), { found: true, index: 4, revision: 4, superseded: false });
     // 다른 투표권은 그대로 받는다. 상한은 MAX_REVISIONS 로 바꾼다
     process.env.MAX_REVISIONS = "2";
     t.after(() => { delete process.env.MAX_REVISIONS; });
