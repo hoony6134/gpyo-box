@@ -1,5 +1,5 @@
 import prismaPkg from "@prisma/client";
-import { castVote, genesis, token as tk, trusteeDecrypt, verifyBoard, type BoardJson } from "gpyo-crypto";
+import { boardHead, castVote, genesis, token as tk, trusteeDecrypt, verifyBoard, type BoardJson } from "gpyo-crypto";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -250,7 +250,7 @@ describe("선거 한 번 (재투표 없음)", () => {
   it("복호화 증명을 검증하고, 전원이 내면 결과를 만든다", async () => {
     const board = await getBoard(s, sim);
     const post = (body: unknown) => http(s, "POST", path(sim, "/decryptions"), body);
-    const s0 = trusteeDecrypt(board, 0, sim.xs[0]);
+    const s0 = trusteeDecrypt(board, 0, sim.xs[0], boardHead(board));
     // 위원 0 의 조각을 위원 1 의 이름으로
     const wrong = await post({ trustee: 1, shares: s0 });
     assert.equal(wrong.status, 400);
@@ -278,7 +278,7 @@ describe("선거 한 번 (재투표 없음)", () => {
     assert.deepEqual((await decrypt(s, sim, 2, board)).body, { status: "CLOSED", submitted: [0, 2], required: 3 });
     assert.equal((await getBoard(s, sim)).tally, null);
     // 마지막 조각이 틀리면 결과가 만들어지지 않는다
-    assert.equal((await post({ trustee: 1, shares: trusteeDecrypt(board, 1, sim.xs[0]) })).body.code, "BAD_PROOF");
+    assert.equal((await post({ trustee: 1, shares: trusteeDecrypt(board, 0, sim.xs[0], boardHead(board)) })).body.code, "BAD_PROOF");
     assert.equal((await http(s, "GET", path(sim))).body.status, "CLOSED");
     assert.deepEqual((await decrypt(s, sim, 1, board)).body, { status: "TALLIED", submitted: [0, 1, 2], required: 3 });
   });
@@ -501,13 +501,13 @@ describe("개표 위원이 동시에 제출", () => {
     assert.equal((await decrypt(s, sim, 0, board)).body.code, "ALREADY_SUBMITTED");
     assert.equal((await decrypt(s, sim, 1, board)).body.status, "CLOSED");
     // 마지막 조각은 저장됐지만 결과를 만들기 전에 요청이 끊긴 상태 (시간 제한·인스턴스 종료)를 만든다
-    await db.partialDecryption.create({ data: { electionId: sim.election.id, trustee: 2, shares: trusteeDecrypt(board, 2, sim.xs[2]) } });
+    await db.partialDecryption.create({ data: { electionId: sim.election.id, trustee: 2, shares: trusteeDecrypt(board, 2, sim.xs[2], boardHead(board)) } });
     const stuck = (await http(s, "GET", path(sim))).body;
     assert.equal(stuck.status, "CLOSED");
     assert.deepEqual(stuck.decryptions, { submitted: [0, 1, 2], required: 3 });
     assert.equal((await getBoard(s, sim)).tally, null);
     // 이미 낸 위원이 다시 보내면 저장된 조각으로 결과를 만든다. 요청에 실린 조각은 쓰지 않는다 (모양만 맞는 값을 보낸다)
-    const shares = trusteeDecrypt(board, 1, sim.xs[1]).map((row) => row.map(() => ({ d: "00".repeat(32), proof: { c: "00".repeat(32), z: "00".repeat(32) } })));
+    const shares = trusteeDecrypt(board, 1, sim.xs[1], boardHead(board)).map((row) => row.map(() => ({ d: "00".repeat(32), proof: { c: "00".repeat(32), z: "00".repeat(32) } })));
     const again = await http(s, "POST", path(sim, "/decryptions"), { trustee: 1, shares });
     assert.equal(again.status, 201, JSON.stringify(again.body));
     assert.deepEqual(again.body, { status: "TALLIED", submitted: [0, 1, 2], required: 3 });

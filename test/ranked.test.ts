@@ -1,4 +1,4 @@
-import { castVote, contestShape, rankedOutcome, rankedTuples, trusteeDecrypt, verifyBoard, type BoardJson, type Choice } from "gpyo-crypto";
+import { boardHead, castVote, contestShape, rankedOutcome, rankedTuples, trusteeDecrypt, verifyBoard, type BoardJson, type Choice } from "gpyo-crypto";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -150,7 +150,7 @@ describe("순위 선택 선거 한 번", () => {
   it("복호화 조각의 모양은 조합 수를 따른다", async () => {
     await close(s, sim);
     const board = await getBoard(s, sim);
-    const s0 = trusteeDecrypt(board, 0, sim.xs[0]);
+    const s0 = trusteeDecrypt(board, 0, sim.xs[0], boardHead(board));
     assert.equal(s0[0].length, 1 + k * k);
     assert.equal(s0[1].length, 2);
     const post = (body: unknown) => http(s, "POST", path(sim, "/decryptions"), body);

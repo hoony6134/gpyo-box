@@ -2,7 +2,7 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import {
-  castVote, dkgAccept, dkgNew, dkgNewSecret, dkgStep, issuerKey, newToken, token as tk, tokenMessage, trusteeDecrypt, trusteeKeygen,
+  boardHead, castVote, dkgAccept, dkgNew, dkgNewSecret, dkgStep, issuerKey, newToken, token as tk, tokenMessage, trusteeDecrypt, trusteeKeygen,
   type BoardJson, type Choice, type ContestJson, type ElectionJson, type KeygenJson,
 } from "gpyo-crypto";
 import type { AddressInfo } from "node:net";
@@ -144,15 +144,13 @@ export async function getBoardPaged(s: Server, sim: Sim): Promise<{ board: Board
 
 /**
  * 개표 위원이 자기 기기에서 게시판을 받아 부분 복호화한 뒤 제출한다.
- * 문턱 방식의 위원은 공고된 마감 상태(기록 수와 마지막 체인 해시)와 받은 게시판을 견준 뒤에만 복호화한다 (PROTOCOL.md 10.2절).
+ * 위원은 키 방식과 상관없이 공고된 마감 상태(기록 수와 마지막 체인 해시)와 받은 게시판을 견준 뒤에만 복호화한다 (PROTOCOL.md 10.2절).
  */
 export async function decrypt(s: Server, sim: Sim, trustee: number, board?: BoardJson) {
   const doc = board ?? (await getBoard(s, sim));
-  let announced: { entries: number; head: string } | undefined;
-  if (sim.election.keygen) {
-    const { count, chainHash } = (await http(s, "GET", `/v1/elections/${sim.election.id}/aggregate`)).body;
-    announced = { entries: count, head: chainHash };
-  }
+  // 마감 전에는 공고된 값이 없다. 그때는 받은 게시판의 머리를 그대로 써서 서버가 거부하는지만 본다.
+  const agg = await http(s, "GET", `/v1/elections/${sim.election.id}/aggregate`);
+  const announced = agg.status === 200 ? { entries: agg.body.count, head: agg.body.chainHash } : boardHead(doc);
   const shares = trusteeDecrypt(doc, trustee, sim.xs[trustee], announced);
   return http(s, "POST", `/v1/elections/${sim.election.id}/decryptions`, { trustee, shares });
 }
