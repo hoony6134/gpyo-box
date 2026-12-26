@@ -566,3 +566,13 @@ describe("기록을 남기지 않는다", () => {
     assert.equal(cols.some((c) => c.data_type === "inet" || /^(ip.*|.*agent|user.*|student.*|e?mail|sub|.*At)$/i.test(c.column_name) && !/^(opens|closes)At$/.test(c.column_name)), false);
   });
 });
+
+describe("WEB_ORIGIN 목록", () => {
+  it("쉼표로 나눈 출처만 허용하고, 비어 있으면 아무것도 허용하지 않는다", async () => {
+    const { webOrigins } = await import("../src/app.js");
+    assert.equal(webOrigins(undefined), false);
+    assert.equal(webOrigins(" , "), false);
+    assert.equal(webOrigins("https://a.test/"), "https://a.test");
+    assert.deepEqual(webOrigins("https://a.test, https://b.test/"), ["https://a.test", "https://b.test"]);
+  });
+});
