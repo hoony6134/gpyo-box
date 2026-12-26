@@ -5,6 +5,8 @@
 - 암호 규약과 기록 형식: `gpyo-crypto/PROTOCOL.md`. 암호 계산은 모두 `gpyo-crypto` 의 함수를 씁니다.
 - NestJS + Prisma 6 + PostgreSQL, Node 22 (ESM)
 
+운영 주소는 `https://box.gist-house.org/v1` 입니다(`https://gpyo-box.vercel.app/v1` 도 같은 서비스입니다). `BOX_ID` 는 주소가 늘어도 바꾸지 않습니다: 내부 호출의 서명 대상이라 `gpyo-api` 와 값이 어긋나면 등록·마감이 거절됩니다.
+
 ## 남기지 않는 것
 
 이 서비스는 발급 서비스(`gpyo-api`)와 다른 사업자·도메인·DB 에 두는 것을 전제로 합니다. 누가 투표권을 받았는지 아는 쪽과 표를 받는 쪽의 기록을 맞춰 볼 수 없게 하려는 것입니다.
