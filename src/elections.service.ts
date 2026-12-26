@@ -6,7 +6,7 @@ import {
 } from "gpyo-crypto";
 import { ApiError, badRequest } from "./errors.js";
 import { PrismaService } from "./prisma.service.js";
-import { ballotChars, isHex, isToken, MAX_BALLOT_CHARS, maxRevisions, normalizeElection, parseShares, parseTime, revoteEnabled } from "./validate.js";
+import { ballotChars, isHex, isToken, MAX_BALLOT_CHARS, maxRevisions, normalizeElection, parseShares, parseTime, requireSoundIssuerKey, revoteEnabled } from "./validate.js";
 
 type Tx = Prisma.TransactionClient;
 export type BoxStatus = "PENDING" | "OPEN" | "CLOSED" | "TALLIED" | "SEALED";
@@ -149,6 +149,7 @@ export class ElectionsService {
     if (!(opensAt < closesAt)) throw badRequest("closesAt 은 opensAt 보다 뒤여야 합니다.");
     return this.internal(id, seq, async (tx, cur) => {
       if (!cur) {
+        requireSoundIssuerKey(election);
         if (election.allowRevote && !revoteEnabled()) throw revoteUnsupported();
         // 복호화 보류는 처음 등록할 때만 정한다. 그 뒤에는 release 로만 풀린다.
         const row = await tx.boxElection.create({
@@ -167,6 +168,7 @@ export class ElectionsService {
       }
       if (submitted.length > 0) throw new ApiError(409, "DECRYPTION_STARTED", "복호화 제출이 시작된 뒤에는 선거를 바꿀 수 없습니다.");
       // 이미 등록된 선거의 마감 시각 변경(조기 종료·연장)은 막지 않는다. 재투표를 켜는 쪽으로 선거 정보를 바꾸는 것만 막는다.
+      if (!sameElection) requireSoundIssuerKey(election);
       if (!sameElection && election.allowRevote && !revoteEnabled()) throw revoteUnsupported();
       const row = await tx.boxElection.update({
         where: { id },

@@ -1,5 +1,5 @@
 import prismaPkg from "@prisma/client";
-import { castVote, genesis, trusteeDecrypt, verifyBoard, type BoardJson } from "gpyo-crypto";
+import { castVote, genesis, token as tk, trusteeDecrypt, verifyBoard, type BoardJson } from "gpyo-crypto";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -56,6 +56,34 @@ describe("내부 호출 서명", () => {
     assert.equal(r.body.code, "BAD_ELECTION");
     assert.equal((await register(s, sim, { opensAt: sim.closesAt, closesAt: sim.opensAt })).status, 400, "시각 순서");
     assert.equal((await http(s, "GET", path(sim))).status, 404);
+  });
+
+  it("약한 발급 공개키로는 등록되지 않는다 (이미 저장된 선거는 그대로 읽힌다)", async () => {
+    const sim = await makeElection({ contests: [2], revote: false });
+    const { n } = sim.election.issuerKey;
+    const short = (await tk.generateIssuerKey(1024)).n.toString(16);
+    const weak: [string, { n: string; e: string }][] = [
+      ["e = 1: 서명이 메시지 그대로다", { n, e: "1" }],
+      ["e = 3", { n, e: "3" }],
+      ["e 의 다른 표기", { n, e: "010001" }],
+      ["1024비트 n", { n: short, e: "10001" }],
+      ["짝수 n", { n: n.slice(0, -1) + "e", e: "10001" }],
+      ["앞자리 0", { n: "0" + n, e: "10001" }],
+    ];
+    for (const [what, issuerKey] of weak) {
+      const r = await register(s, sim, { election: { ...sim.election, issuerKey } });
+      assert.equal(r.status, 400, what);
+      assert.equal(r.body.code, "BAD_ELECTION", what);
+    }
+    assert.equal((await http(s, "GET", path(sim))).status, 404);
+    assert.equal((await register(s, sim)).status, 200);
+    // 표가 들어오기 전이라도 약한 키로 바꿀 수 없다
+    assert.equal((await register(s, sim, { election: { ...sim.election, issuerKey: { n, e: "3" } } })).body.code, "BAD_ELECTION");
+    // 이 검사가 생기기 전에 저장된 선거: 읽기와 마감 시각 변경은 그대로 된다
+    const old = { ...sim.election, issuerKey: { n, e: "3" } };
+    await db.boxElection.update({ where: { id: sim.election.id }, data: { election: old } });
+    assert.deepEqual((await http(s, "GET", path(sim))).body.election.issuerKey, { n, e: "3" });
+    assert.equal((await register(s, sim, { election: old, closesAt: new Date(Date.now() - 1000).toISOString() })).body.status, "CLOSED");
   });
 });
 

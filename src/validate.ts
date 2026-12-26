@@ -115,6 +115,21 @@ export function normalizeElection(raw: unknown, id: string): ElectionJson {
   return election;
 }
 
+/**
+ * 발급 공개키(RSA)가 쓸 만한 키인지. 선거를 새로 등록하거나 선거 정보를 바꿀 때만 본다 (이미 저장된 선거는 그대로 읽힌다).
+ * e 가 1 이면 서명이 메시지 그대로라 비밀키 없이 누구나 투표권을 만들고, n 이 짧으면 인수분해된다. 그런 키로 만든 게시판도
+ * 검증기는 받아들이므로 여기서 걸러 낸다. 조건: n 은 2048~8192비트의 홀수(앞자리 0 없는 소문자 16진), e 는 65537.
+ */
+export function requireSoundIssuerKey(e: Pick<ElectionJson, "issuerKey">): void {
+  const { n, e: exponent } = e.issuerKey;
+  const bad = (what: string) => new ApiError(400, "BAD_ELECTION", `선거 정보가 올바르지 않습니다: 발급 공개키 (${what})`);
+  if (!/^[1-9a-f][0-9a-f]*$/.test(n)) throw bad("n 은 앞자리 0 없는 소문자 16진");
+  const bits = (n.length - 1) * 4 + parseInt(n[0], 16).toString(2).length;
+  if (bits < 2048 || bits > 8192) throw bad("n 은 2048~8192비트");
+  if (parseInt(n[n.length - 1], 16) % 2 === 0) throw bad("n 은 홀수");
+  if (exponent !== "10001") throw bad("e 는 65537");
+}
+
 type Bad = (what: string) => ApiError;
 
 function normalizeTrustees(raw: unknown, bad: Bad): NonNullable<ElectionJson["trustees"]> {
