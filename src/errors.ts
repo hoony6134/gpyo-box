@@ -3,7 +3,8 @@ import type { Response } from "express";
 
 /** 규약의 오류 본문 `{ code, message }` 를 만드는 예외 */
 export class ApiError extends HttpException {
-  constructor(status: number, readonly code: string, message: string) {
+  /** headers: 오류 응답에 함께 실을 헤더 (요청에서 온 값을 넣지 않는다) */
+  constructor(status: number, readonly code: string, message: string, readonly headers: Record<string, string> = {}) {
     super({ code, message }, status);
   }
 }
@@ -29,6 +30,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
     const res = host.switchToHttp().getResponse<Response>();
     if (res.headersSent) return;
     if (err instanceof ApiError) {
+      for (const [name, value] of Object.entries(err.headers)) res.setHeader(name, value);
       res.status(err.getStatus()).json({ code: err.code, message: err.message });
       return;
     }

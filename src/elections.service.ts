@@ -42,6 +42,9 @@ const notFound = () => new ApiError(404, "ELECTION_NOT_FOUND", "선거를 찾을
 const notOpen = (status: BoxStatus) =>
   new ApiError(409, "ELECTION_NOT_OPEN", status === "PENDING" ? "아직 투표가 시작되지 않았습니다." : "투표가 끝났습니다.");
 const changed = () => new ApiError(409, "BOARD_CHANGED", "처리하는 동안 게시판이 바뀌었습니다. 다시 시도해 주세요.");
+const badSignature = () => new ApiError(401, "BAD_SIGNATURE", "요청 서명이 올바르지 않습니다.");
+const staleSequence = (last: bigint) =>
+  new ApiError(409, "STALE_SEQUENCE", "이미 받은 순번이거나 그보다 앞선 순번입니다. 더 큰 순번으로 새로 서명해 보내 주세요.", { "X-Gpyo-Seq": last.toString() });
 const revoteUnsupported = () =>
   new ApiError(400, "REVOTE_UNSUPPORTED", "이 투표함은 표를 고쳐 낼 수 있는 선거(allowRevote)를 받지 않습니다. 투표권이 공개 게시판에 실려 남의 표를 덮어쓸 수 있기 때문입니다.");
 
@@ -107,13 +110,39 @@ export class ElectionsService {
 
   // ── 내부 호출 (gpyo-api) ──
 
-  async register(id: string, body: unknown) {
+  /**
+   * 내부 호출 하나를 선거 행을 잠근 트랜잭션에서 처리한다. `seq` 는 서명에 들어 있던 선거별 순번이다 (예전 형식의 요청이면 null).
+   * 순번은 앞서 받은 어떤 요청보다도 커야 한다. 그래서 가로챈 요청을 다시 보내도(일정 되돌리기 등) 받지 않는다.
+   * 순번이 맞았지만 다른 규칙으로 거절한 요청도 순번은 쓴 것으로 적는다: 거절된 요청을 조건이 바뀐 뒤 다시 보낼 수 없다.
+   */
+  private async internal<T>(id: string, seq: bigint | null, work: (tx: Tx, cur: BoxElection | null) => Promise<T>): Promise<T> {
+    let spent = false;
+    try {
+      return await this.db.$transaction(async (tx) => {
+        const cur = await this.lock(tx, id);
+        if (cur) {
+          // 새 형식의 요청을 한 번이라도 받은 선거는 예전 형식으로 돌아가지 않는다.
+          if (seq === null ? cur.internalSeq > 0n : seq <= cur.internalSeq) throw seq === null ? badSignature() : staleSequence(cur.internalSeq);
+          spent = seq !== null;
+        }
+        const out = await work(tx, cur);
+        if (seq !== null) await tx.boxElection.update({ where: { id }, data: { internalSeq: seq } });
+        return out;
+      }, TX);
+    } catch (err) {
+      if (spent && seq !== null && err instanceof ApiError) {
+        await this.db.boxElection.updateMany({ where: { id, internalSeq: { lt: seq } }, data: { internalSeq: seq } });
+      }
+      throw err;
+    }
+  }
+
+  async register(id: string, body: unknown, seq: bigint | null = null) {
     const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
     const election = normalizeElection(b.election, id);
     const opensAt = parseTime(b.opensAt), closesAt = parseTime(b.closesAt);
     if (!(opensAt < closesAt)) throw badRequest("closesAt 은 opensAt 보다 뒤여야 합니다.");
-    return this.db.$transaction(async (tx) => {
-      const cur = await this.lock(tx, id);
+    return this.internal(id, seq, async (tx, cur) => {
       if (!cur) {
         if (election.allowRevote && !revoteEnabled()) throw revoteUnsupported();
         // 복호화 보류는 처음 등록할 때만 정한다. 그 뒤에는 release 로만 풀린다.
@@ -143,32 +172,30 @@ export class ElectionsService {
         },
       });
       return this.view(row, submitted);
-    }, TX);
+    });
   }
 
-  async seal(id: string) {
-    return this.db.$transaction(async (tx) => {
-      const cur = await this.lock(tx, id);
+  async seal(id: string, seq: bigint | null = null) {
+    return this.internal(id, seq, async (tx, cur) => {
       if (!cur) throw notFound();
       if (cur.phase === "TALLIED") throw new ApiError(409, "ALREADY_TALLIED", "이미 개표한 선거입니다.");
       // 모자란 조각이 남아 있다가 나중에 채워지는 일이 없도록 지운다. 암호문(게시판)은 그대로 둔다.
       await tx.partialDecryption.deleteMany({ where: { electionId: id } });
       const row = cur.phase === "SEALED" ? cur : await tx.boxElection.update({ where: { id }, data: { phase: "SEALED" } });
       return this.view(row, []);
-    }, TX);
+    });
   }
 
   /** 개표 기준을 충족했다는 gpyo-api 의 확인. 이때부터 부분 복호화를 받는다. 여러 번 불러도 된다. */
-  async release(id: string) {
-    return this.db.$transaction(async (tx) => {
-      const cur = await this.lock(tx, id);
+  async release(id: string, seq: bigint | null = null) {
+    return this.internal(id, seq, async (tx, cur) => {
       if (!cur) throw notFound();
       const st = statusOf(cur);
       if (st === "SEALED") throw new ApiError(409, "SEALED", "미개표로 종결한 선거입니다. 복호화를 받지 않습니다.");
       if (st === "PENDING" || st === "OPEN") throw new ApiError(409, "NOT_CLOSED", "투표가 끝난 뒤에만 복호화를 열 수 있습니다.");
       const row = cur.decryptionHold ? await tx.boxElection.update({ where: { id }, data: { decryptionHold: false } }) : cur;
       return this.view(row, await this.submitted(id, tx));
-    }, TX);
+    });
   }
 
   // ── 공개 ──

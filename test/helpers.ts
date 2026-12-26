@@ -7,9 +7,11 @@ import {
 } from "gpyo-crypto";
 import type { AddressInfo } from "node:net";
 import { createApp } from "../src/app.js";
-import { signedMessage } from "../src/internal.guard.js";
+import { signedMessage, signedMessageV2 } from "../src/internal.guard.js";
 
 export const WEB_ORIGIN = "https://web.gpyo.test";
+/** 이 투표함의 식별자. 내부 호출의 서명 대상에 들어간다. */
+export const BOX_ID = "https://box.gpyo.test";
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
 export const apiKey = ed25519.keygen();
@@ -20,6 +22,7 @@ export type Server = { app: NestExpressApplication; url: string };
 export async function startServer(): Promise<Server> {
   process.env.API_VERIFY_KEY = hex(apiKey.publicKey);
   process.env.WEB_ORIGIN = WEB_ORIGIN;
+  process.env.BOX_ID = BOX_ID;
   const app = await createApp();
   await app.listen(0, "127.0.0.1");
   const { port } = app.getHttpServer().address() as AddressInfo;
@@ -35,8 +38,23 @@ export async function http(s: Server, method: string, path: string, body?: unkno
   return { status: r.status, body: text ? JSON.parse(text) : null, headers: r.headers };
 }
 
-/** gpyo-api 가 하는 것처럼 `<메서드> <경로>\n<본문>` 에 서명해 보낸다. */
-export function signed(s: Server, method: string, path: string, body?: unknown, key: Uint8Array = apiKey.secretKey): Promise<Res> {
+let lastSeq = 0;
+/** gpyo-api 가 하듯 지금 시각을 바탕으로, 앞서 쓴 값보다 큰 순번을 낸다. */
+export const nextSeq = (): string => String((lastSeq = Math.max(Date.now(), lastSeq + 1)));
+
+/** gpyo-api 가 하는 것처럼 받는 투표함·메서드·경로·보낸 시각·순번·본문에 서명해 보낸다. `over` 로 시각·순번·받는 투표함을 바꿔 볼 수 있다. */
+export function signed(
+  s: Server, method: string, path: string, body?: unknown, key: Uint8Array = apiKey.secretKey,
+  over: { timestamp?: string; seq?: string; audience?: string } = {},
+): Promise<Res> {
+  const raw = body === undefined ? "" : JSON.stringify(body);
+  const timestamp = over.timestamp ?? String(Date.now()), seq = over.seq ?? nextSeq();
+  const sig = hex(ed25519.sign(signedMessageV2(over.audience ?? BOX_ID, method, path, timestamp, seq, Buffer.from(raw, "utf8")), key));
+  return http(s, method, path, body === undefined ? undefined : raw, { "x-gpyo-signature": sig, "x-gpyo-timestamp": timestamp, "x-gpyo-seq": seq });
+}
+
+/** 예전 형식(v1): `<메서드> <경로>\n<본문>` 에만 서명한다. 시각도 순번도 없다. */
+export function signedV1(s: Server, method: string, path: string, body?: unknown, key: Uint8Array = apiKey.secretKey): Promise<Res> {
   const raw = body === undefined ? "" : JSON.stringify(body);
   const sig = hex(ed25519.sign(signedMessage(method, path, Buffer.from(raw, "utf8")), key));
   return http(s, method, path, body === undefined ? undefined : raw, { "x-gpyo-signature": sig });
