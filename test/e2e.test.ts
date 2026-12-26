@@ -381,6 +381,48 @@ describe("재투표 허용", () => {
     assert.deepEqual(verifyBoard(done), [truth]);
     verifyWithPython(t, done);
   });
+
+  it("한 투표권으로 낼 수 있는 표의 수에 상한이 있고, 같은 표는 몇 번을 보내도 한 번만 적는다", async (t) => {
+    allowRevote(t);
+    const sim = await makeElection({ contests: [3], revote: true, trustees: 2 });
+    await register(s, sim);
+    const tok = issue(sim);
+    // 같은 표를 동시에 여러 번 보낸다: 한 번만 기록되고 나머지는 그 기록을 다시 알려 준다
+    const first = castVote(sim.election, tok.token, [0]);
+    const body = { token: tok.token, signature: tok.signature, ballot: first.ballot };
+    const same = await Promise.all(Array.from({ length: 6 }, () => http(s, "POST", path(sim, "/ballots"), body)));
+    assert.deepEqual(same.map((r) => r.status).sort(), [200, 200, 200, 200, 200, 201], JSON.stringify(same.map((r) => r.body)));
+    same.forEach((r) => assert.deepEqual(r.body, { receipt: first.receipt, revision: 0, chainHash: same[0].body.chainHash }));
+    assert.equal((await http(s, "GET", path(sim))).body.head.count, 1);
+    // 기본 상한은 다섯 장 (revision 0~4)
+    for (let rev = 1; rev < 5; rev++) assert.equal((await vote(s, sim, tok, [rev % 3])).body.revision, rev);
+    const over = await vote(s, sim, tok, [2]);
+    assert.equal(over.status, 409);
+    assert.equal(over.body.code, "REVISION_LIMIT");
+    // 상한에 닿은 투표권은 증명을 보기 전에 거부한다
+    const junk = await http(s, "POST", path(sim, "/ballots"), { ...body, ballot: "0".repeat(first.ballot.length) });
+    assert.equal(junk.body.code, "REVISION_LIMIT");
+    // 이미 기록된 표의 재전송은 상한과 상관없이 그 기록을 알려 준다
+    const again = await http(s, "POST", path(sim, "/ballots"), body);
+    assert.equal(again.status, 200);
+    assert.equal(again.body.revision, 0);
+    assert.equal((await http(s, "GET", path(sim))).body.head.count, 5);
+    // 다른 투표권은 그대로 받는다. 상한은 MAX_REVISIONS 로 바꾼다
+    process.env.MAX_REVISIONS = "2";
+    t.after(() => { delete process.env.MAX_REVISIONS; });
+    const other = issue(sim);
+    assert.equal((await vote(s, sim, other, [1])).body.revision, 0);
+    assert.equal((await vote(s, sim, other, [2])).body.revision, 1);
+    assert.equal((await vote(s, sim, other, [0])).body.code, "REVISION_LIMIT");
+
+    await close(s, sim);
+    const board = await getBoard(s, sim);
+    assert.equal(board.entries.length, 7);
+    await decrypt(s, sim, 0, board);
+    assert.equal((await decrypt(s, sim, 1, board)).body.status, "TALLIED");
+    // tok 의 마지막 표는 revision 4 (선택지 1), other 의 마지막 표는 선택지 2
+    assert.deepEqual(verifyBoard(await getBoard(s, sim)), [[0, 1, 1]]);
+  });
 });
 
 describe("개표 위원이 동시에 제출", () => {

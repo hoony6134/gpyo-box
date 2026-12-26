@@ -6,7 +6,7 @@ import {
 } from "gpyo-crypto";
 import { ApiError, badRequest } from "./errors.js";
 import { PrismaService } from "./prisma.service.js";
-import { ballotChars, isHex, isToken, MAX_BALLOT_CHARS, normalizeElection, parseShares, parseTime, revoteEnabled } from "./validate.js";
+import { ballotChars, isHex, isToken, MAX_BALLOT_CHARS, maxRevisions, normalizeElection, parseShares, parseTime, revoteEnabled } from "./validate.js";
 
 type Tx = Prisma.TransactionClient;
 export type BoxStatus = "PENDING" | "OPEN" | "CLOSED" | "TALLIED" | "SEALED";
@@ -45,6 +45,9 @@ const changed = () => new ApiError(409, "BOARD_CHANGED", "처리하는 동안 �
 const badSignature = () => new ApiError(401, "BAD_SIGNATURE", "요청 서명이 올바르지 않습니다.");
 const staleSequence = (last: bigint) =>
   new ApiError(409, "STALE_SEQUENCE", "이미 받은 순번이거나 그보다 앞선 순번입니다. 더 큰 순번으로 새로 서명해 보내 주세요.", { "X-Gpyo-Seq": last.toString() });
+const tokenUsed = () => new ApiError(409, "TOKEN_USED", "이미 사용한 투표권입니다.");
+const revoteDisabled = () => new ApiError(409, "REVOTE_DISABLED", "이 투표함은 표 고쳐 내기를 받지 않습니다. 처음 낸 표가 그대로 집계됩니다.");
+const revisionLimit = () => new ApiError(409, "REVISION_LIMIT", "이 투표권으로 표를 고쳐 낼 수 있는 횟수를 모두 썼습니다. 마지막으로 낸 표가 집계됩니다.");
 const revoteUnsupported = () =>
   new ApiError(400, "REVOTE_UNSUPPORTED", "이 투표함은 표를 고쳐 낼 수 있는 선거(allowRevote)를 받지 않습니다. 투표권이 공개 게시판에 실려 남의 표를 덮어쓸 수 있기 때문입니다.");
 
@@ -228,8 +231,7 @@ export class ElectionsService {
     // 이미 기록된 표를 그대로 다시 보낸 경우: 새로 적지 않고 그 기록의 접수 내용을 다시 알려 준다 (응답을 못 받은 유권자의 재전송)
     const same = mine.find((en) => en.receipt === receipt);
     if (same) return { accepted: { receipt, revision: same.revision, chainHash: same.chainHash }, resent: true };
-    if (mine.length && !e.allowRevote) throw new ApiError(409, "TOKEN_USED", "이미 사용한 투표권입니다.");
-    if (mine.length && !revoteEnabled()) throw new ApiError(409, "REVOTE_DISABLED", "이 투표함은 표 고쳐 내기를 받지 않습니다. 처음 낸 표가 그대로 집계됩니다.");
+    this.requireRoom(e, mine.length);
 
     try {
       checkBallot(e, h, token, ballot);
@@ -245,11 +247,14 @@ export class ElectionsService {
         if (cur.configVersion !== pre.configVersion) throw changed();
         const now = statusOf(cur);
         if (now !== "OPEN") throw notOpen(now);
-        const last = await tx.ballotEntry.findFirst({ where: { electionId: id, token }, orderBy: { revision: "desc" }, select: { revision: true } });
-        if (last && !e.allowRevote) throw new ApiError(409, "TOKEN_USED", "이미 사용한 투표권입니다.");
-        // 예전에 재투표를 켜고 등록한 선거: 첫 표만 받는다. 공개된 투표권으로 남의 표를 덮어쓰는 길을 닫는다.
-        if (last && !revoteEnabled()) throw new ApiError(409, "REVOTE_DISABLED", "이 투표함은 표 고쳐 내기를 받지 않습니다. 처음 낸 표가 그대로 집계됩니다.");
-        const revision = last ? last.revision + 1 : 0;
+        // 잠금 밖에서 본 것을 잠금 안에서 다시 본다: 같은 표가 동시에 두 번 들어와도 한 번만 적는다.
+        const prior = await tx.ballotEntry.findMany({
+          where: { electionId: id, token }, orderBy: { revision: "desc" }, select: { revision: true, receipt: true, chainHash: true },
+        });
+        const dup = prior.find((en) => en.receipt === receipt);
+        if (dup) return { accepted: { receipt, revision: dup.revision, chainHash: dup.chainHash }, resent: true };
+        this.requireRoom(e, prior.length);
+        const revision = prior.length ? prior[0].revision + 1 : 0;
         const chainHash = chainNext(cur.headHash, token, revision, receipt);
         await tx.ballotEntry.create({
           data: { electionId: id, index: cur.count, token, signature, revision, ballot, receipt, prevHash: cur.headHash, chainHash },
@@ -261,6 +266,15 @@ export class ElectionsService {
       if (err instanceof prismaPkg.Prisma.PrismaClientKnownRequestError && err.code === "P2002") throw changed();
       throw err;
     }
+  }
+
+  /** 이 투표권으로 표를 하나 더 낼 수 있는지. `used` 는 이 투표권으로 이미 기록된 표의 수다. */
+  private requireRoom(e: ElectionJson, used: number): void {
+    if (used === 0) return;
+    if (!e.allowRevote) throw tokenUsed();
+    // 예전에 재투표를 켜고 등록한 선거: 첫 표만 받는다. 공개된 투표권으로 남의 표를 덮어쓰는 길을 닫는다.
+    if (!revoteEnabled()) throw revoteDisabled();
+    if (used >= maxRevisions()) throw revisionLimit();
   }
 
   async receipt(id: string, receipt: string): Promise<{ found: boolean; index?: number }> {

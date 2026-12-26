@@ -31,6 +31,16 @@ export const isElectionId = (v: unknown): v is string => typeof v === "string" &
  * 규약(v2)이 들어오기 전까지 막아 둔다. 위험을 알고 시험·개발에서만 켜려면 GPYO_BOX_UNSAFE_ALLOW_REVOTE=1.
  */
 export const revoteEnabled = (): boolean => process.env.GPYO_BOX_UNSAFE_ALLOW_REVOTE === "1";
+/**
+ * 한 투표권으로 낼 수 있는 표의 수 (처음 낸 표를 포함한다). 재투표를 받는 경우에만 뜻이 있다.
+ * 상한이 없으면 투표권 하나로 게시판을 끝없이 늘릴 수 있고, 그만큼 모든 검증자와 개표 위원의 일이 늘어난다.
+ * 기본 5, MAX_REVISIONS 로 2~16 사이에서 바꾼다.
+ */
+const MAX_REVISIONS = 5;
+export const maxRevisions = (): number => {
+  const n = Number(process.env.MAX_REVISIONS);
+  return Number.isInteger(n) && n >= 2 && n <= 16 ? n : MAX_REVISIONS;
+};
 export const isToken = (v: unknown): v is string => typeof v === "string" && HEX64.test(v);
 export const isHex = (v: unknown, maxLen: number): v is string => typeof v === "string" && v.length > 0 && v.length <= maxLen && v.length % 2 === 0 && HEX.test(v);
 
