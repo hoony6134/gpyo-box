@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { ballotChars, MAX_BALLOT_CHARS } from "../src/validate.js";
-import { close, decrypt, getBoard, getBoardPaged, http, issue, makeElection, register, startServer, vote, type Server, type Sim } from "./helpers.js";
+import { allowRevote, close, decrypt, getBoard, getBoardPaged, http, issue, makeElection, register, startServer, vote, type Server, type Sim } from "./helpers.js";
 
 const VERIFY_PY = process.env.GPYO_VERIFY ?? join(process.cwd(), "..", "gpyo-verify", "verify.py");
 const outDir = mkdtempSync(join(tmpdir(), "gpyo-box-ranked-"));
@@ -185,6 +185,7 @@ describe("순위 선택 선거 한 번", () => {
 
 describe("순위 선택과 재투표", () => {
   it("순위를 고쳐 내면 마지막 표만 집계된다", async (t) => {
+    allowRevote(t);
     const sim = await makeElection({ contests: [{ n: 3, type: "ranked" }], revote: true, trustees: 2 });
     await register(s, sim);
     const tuples = rankedTuples(3, 2), truth = tuples.map(() => 0);

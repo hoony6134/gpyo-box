@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import prismaPkg from "@prisma/client";
 import { genesis, genesisOf, trusteeDecrypt, verifyBoard, type BoardJson, type ElectionJson } from "gpyo-crypto";
-import { close, decrypt, getBoard, getBoardPaged, http, issue, makeElection, register, runCeremony, signed, startServer, vote, type Server, type Sim } from "./helpers.js";
+import { allowRevote, close, decrypt, getBoard, getBoardPaged, http, issue, makeElection, register, runCeremony, signed, startServer, vote, type Server, type Sim } from "./helpers.js";
 
 const VERIFY_PY = process.env.GPYO_VERIFY ?? join(process.cwd(), "..", "gpyo-verify", "verify.py");
 const outDir = mkdtempSync(join(tmpdir(), "gpyo-box-th-"));
@@ -90,6 +90,7 @@ describe("문턱 방식의 선거 등록", () => {
 
 describe("문턱 방식의 개표 (3명 가운데 2명)", () => {
   it("t−1 명으로는 개표되지 않고, 다른 위원의 조각은 받지 않으며, t 명이 모이면 개표한다", async (t) => {
+    allowRevote(t);
     const sim = await makeElection({ contests: [3, { n: 3, type: "ranked" }], revote: true, threshold: { t: 2, n: 3 } });
     await register(s, sim);
     const truth = [[0, 0, 0], Array(9).fill(0) as number[]];

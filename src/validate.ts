@@ -23,6 +23,14 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 const str = (v: unknown, max: number): v is string => typeof v === "string" && v.length <= max;
 
 export const isElectionId = (v: unknown): v is string => typeof v === "string" && ID.test(v);
+
+/**
+ * 표 고쳐 내기(재투표)를 받는지. 기본은 받지 않는다.
+ * 지금 규약(v1)에서 고쳐 낼 자격은 `token` 과 `signature` 뿐인데, 둘 다 표가 기록되는 순간 공개 게시판에 실린다.
+ * 그래서 재투표를 켠 선거에서는 게시판을 읽은 누구나 남의 표를 덮어쓸 수 있다. 투표권이 유권자의 서명 키에 묶이는
+ * 규약(v2)이 들어오기 전까지 막아 둔다. 위험을 알고 시험·개발에서만 켜려면 GPYO_BOX_UNSAFE_ALLOW_REVOTE=1.
+ */
+export const revoteEnabled = (): boolean => process.env.GPYO_BOX_UNSAFE_ALLOW_REVOTE === "1";
 export const isToken = (v: unknown): v is string => typeof v === "string" && HEX64.test(v);
 export const isHex = (v: unknown, maxLen: number): v is string => typeof v === "string" && v.length > 0 && v.length <= maxLen && v.length % 2 === 0 && HEX.test(v);
 

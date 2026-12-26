@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { close, decrypt, getBoard, http, issue, makeElection, otherKey, pick, register, signed, startServer, vote, WEB_ORIGIN, type Server, type Sim } from "./helpers.js";
+import { allowRevote, close, decrypt, getBoard, http, issue, makeElection, otherKey, pick, register, signed, startServer, vote, WEB_ORIGIN, type Server, type Sim } from "./helpers.js";
 
 const VERIFY_PY = process.env.GPYO_VERIFY ?? join(process.cwd(), "..", "gpyo-verify", "verify.py");
 const outDir = mkdtempSync(join(tmpdir(), "gpyo-box-"));
@@ -280,7 +280,46 @@ describe("투표 시간", () => {
 });
 
 describe("재투표 허용", () => {
+  it("재투표를 켠 선거는 기본으로 등록되지 않는다", async () => {
+    const sim = await makeElection({ contests: [2], revote: true, trustees: 1 });
+    const r = await register(s, sim);
+    assert.equal(r.status, 400);
+    assert.equal(r.body.code, "REVOTE_UNSUPPORTED");
+    assert.equal((await http(s, "GET", path(sim))).status, 404);
+    // 재투표 없이 등록한 뒤 표가 들어오기 전에 재투표를 켜는 쪽으로 바꾸는 것도 받지 않는다
+    const plain = await makeElection({ contests: [2], revote: false, trustees: 1 });
+    assert.equal((await register(s, plain)).status, 200);
+    const flipped = await register(s, plain, { election: { ...plain.election, allowRevote: true } });
+    assert.equal(flipped.status, 400);
+    assert.equal(flipped.body.code, "REVOTE_UNSUPPORTED");
+    assert.equal((await http(s, "GET", path(plain))).body.election.allowRevote, false);
+  });
+
+  it("예전에 등록된 재투표 선거는 첫 표만 받는다: 게시판에 공개된 투표권으로 남의 표를 덮어쓸 수 없다", async () => {
+    const sim = await makeElection({ contests: [3], revote: true, trustees: 2 });
+    process.env.GPYO_BOX_UNSAFE_ALLOW_REVOTE = "1"; // 이 방어가 들어오기 전에 등록된 선거를 만든다
+    try { assert.equal((await register(s, sim)).status, 200); } finally { delete process.env.GPYO_BOX_UNSAFE_ALLOW_REVOTE; }
+    const mine = issue(sim);
+    assert.equal((await vote(s, sim, mine, [0])).status, 201);
+    // 공격자는 투표 중인 게시판에서 token 과 signature 를 읽어, 그 토큰으로 다른 선택의 표를 만든다
+    const seen = (await getBoard(s, sim)).entries[0];
+    assert.equal(seen.token, mine.token);
+    const forged = await http(s, "POST", path(sim, "/ballots"), { token: seen.token, signature: seen.signature, ballot: castVote(sim.election, seen.token, [2]).ballot });
+    assert.equal(forged.status, 409);
+    assert.equal(forged.body.code, "REVOTE_DISABLED");
+    // 게시판에 있는 표를 그대로 다시 내도 받지 않는다
+    assert.equal((await http(s, "POST", path(sim, "/ballots"), { token: seen.token, signature: seen.signature, ballot: seen.ballot })).body.code, "REVOTE_DISABLED");
+    assert.equal((await http(s, "GET", path(sim))).body.head.count, 1);
+    // 마감 시각 변경(조기 종료)은 그대로 된다
+    assert.equal((await close(s, sim)).body.status, "CLOSED");
+    const board = await getBoard(s, sim);
+    await decrypt(s, sim, 0, board);
+    assert.equal((await decrypt(s, sim, 1, board)).body.status, "TALLIED");
+    assert.deepEqual(verifyBoard(await getBoard(s, sim)), [[1, 0, 0]]);
+  });
+
   it("revision 이 1씩 늘고 마지막 표만 집계된다", async (t) => {
+    allowRevote(t);
     const sim = await makeElection({ contests: [3], revote: true, trustees: 2 });
     await register(s, sim);
     const truth = [0, 0, 0];

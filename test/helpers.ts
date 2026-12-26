@@ -140,3 +140,9 @@ export async function decrypt(s: Server, sim: Sim, trustee: number, board?: Boar
 }
 
 export const pick = (n: number) => Number(crypto.getRandomValues(new Uint32Array(1))[0] % n);
+
+/** 재투표를 켠 채로 시험한다. 투표함은 기본으로 재투표를 받지 않는다 (GPYO_BOX_UNSAFE_ALLOW_REVOTE). 시험이 끝나면 되돌린다. */
+export function allowRevote(t: { after: (f: () => void) => void }): void {
+  process.env.GPYO_BOX_UNSAFE_ALLOW_REVOTE = "1";
+  t.after(() => { delete process.env.GPYO_BOX_UNSAFE_ALLOW_REVOTE; });
+}
