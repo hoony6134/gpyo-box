@@ -455,6 +455,31 @@ describe("개표 위원이 동시에 제출", () => {
     assert.equal((await decrypt(s, sim, 1)).body.status, "TALLIED");
     assert.deepEqual(verifyBoard(await getBoard(s, sim)), [[0, 0]]);
   });
+
+  it("조각이 다 모였는데 결과를 만들던 요청이 끊겼으면, 이미 낸 위원의 재요청으로 결과를 만든다", async () => {
+    const sim = await makeElection({ contests: [2], revote: false, trustees: 3 });
+    await register(s, sim);
+    for (const c of [0, 1, 1]) assert.equal((await vote(s, sim, issue(sim), [c])).status, 201);
+    await close(s, sim);
+    const board = await getBoard(s, sim);
+    assert.equal((await decrypt(s, sim, 0, board)).body.status, "CLOSED");
+    // 조각이 모이기 전에는 이미 낸 위원의 재요청이 아무 일도 하지 않는다
+    assert.equal((await decrypt(s, sim, 0, board)).body.code, "ALREADY_SUBMITTED");
+    assert.equal((await decrypt(s, sim, 1, board)).body.status, "CLOSED");
+    // 마지막 조각은 저장됐지만 결과를 만들기 전에 요청이 끊긴 상태 (시간 제한·인스턴스 종료)를 만든다
+    await db.partialDecryption.create({ data: { electionId: sim.election.id, trustee: 2, shares: trusteeDecrypt(board, 2, sim.xs[2]) } });
+    const stuck = (await http(s, "GET", path(sim))).body;
+    assert.equal(stuck.status, "CLOSED");
+    assert.deepEqual(stuck.decryptions, { submitted: [0, 1, 2], required: 3 });
+    assert.equal((await getBoard(s, sim)).tally, null);
+    // 이미 낸 위원이 다시 보내면 저장된 조각으로 결과를 만든다. 요청에 실린 조각은 쓰지 않는다 (모양만 맞는 값을 보낸다)
+    const shares = trusteeDecrypt(board, 1, sim.xs[1]).map((row) => row.map(() => ({ d: "00".repeat(32), proof: { c: "00".repeat(32), z: "00".repeat(32) } })));
+    const again = await http(s, "POST", path(sim, "/decryptions"), { trustee: 1, shares });
+    assert.equal(again.status, 201, JSON.stringify(again.body));
+    assert.deepEqual(again.body, { status: "TALLIED", submitted: [0, 1, 2], required: 3 });
+    assert.equal((await decrypt(s, sim, 1, board)).body.code, "ALREADY_TALLIED");
+    assert.deepEqual(verifyBoard(await getBoard(s, sim)), [[1, 2]]);
+  });
 });
 
 describe("미개표 종결", () => {

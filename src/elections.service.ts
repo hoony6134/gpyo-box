@@ -65,6 +65,8 @@ export class ElectionsService {
   private readonly known = new Map<string, Known>();
   // 마감된 게시판의 합친 암호문. 머리(기록 수와 체인 값)마다 한 번만 계산한다.
   private readonly aggregates = new Map<string, Aggregate>();
+  // 지금 돌고 있는 결과 만들기 (선거 id 별)
+  private readonly finalizing = new Map<string, Promise<boolean>>();
 
   constructor(private readonly db: PrismaService) {}
 
@@ -342,7 +344,13 @@ export class ElectionsService {
     if (typeof trustee !== "number" || !Number.isInteger(trustee) || trustee < 0 || trustee >= n) throw badRequest("개표 위원 번호가 올바르지 않습니다.");
     const shares = parseShares(e, b.shares);
     const already = () => new ApiError(409, "ALREADY_SUBMITTED", "이미 부분 복호화를 제출한 위원입니다.");
-    if ((await this.submitted(id)).includes(trustee)) throw already();
+    const had = await this.submitted(id);
+    if (had.includes(trustee)) {
+      // 필요한 수의 조각이 모였는데 결과가 없다면 결과를 만들던 요청이 도중에 끊긴 것이다 (시간 제한, 인스턴스 종료).
+      // 그때는 이미 낸 위원이 다시 보낸 요청으로 결과를 만든다. 조각은 저장된 것을 쓰고, 이 요청에 실린 조각은 쓰지 않는다.
+      if (had.length >= required && (await this.finalizeOnce(id))) return { status: "TALLIED" as BoxStatus, submitted: had, required, ...(mode === "threshold" ? { trustees: n } : {}) };
+      throw already();
+    }
     const badProof = () => new ApiError(400, "BAD_PROOF", "부분 복호화의 증명이 올바르지 않습니다.");
 
     // 증명이 곧 인증이다: 위원의 공개키(문턱 방식은 키 생성 기록에서 나온 그 위원의 검증 키)로, 지금 게시판의 합친 암호문에 대한 조각인지 확인한다.
@@ -381,7 +389,7 @@ export class ElectionsService {
       throw err;
     }
     // 두 위원이 동시에 마지막 조각을 낸 경우: 둘 다 저장만 했으므로 여기서 결과를 만든다.
-    if (!tally && submitted.length >= required) await this.finalize(id);
+    if (!tally && submitted.length >= required) await this.finalizeOnce(id);
     const row = await this.row(id);
     return { status: statusOf(row), submitted, required, ...(mode === "threshold" ? { trustees: n } : {}) };
   }
@@ -440,20 +448,35 @@ export class ElectionsService {
     return { trustees: who, decryptions, counts: tallyFromAggregate(e, agg, decryptions, counted, who) };
   }
 
-  /** 필요한 수의 조각이 모였는데 결과가 없으면 만든다. */
-  private async finalize(id: string): Promise<void> {
+  /**
+   * 같은 선거의 결과 만들기는 한 인스턴스에서 한 번에 하나만 돈다. 겹친 요청은 앞의 것이 끝난 뒤에 차례로 돌고,
+   * 앞의 것이 결과를 만들었으면 다시 하지 않는다. (앞의 것이 "그사이 조각이 더 들어와" 물러났다면 뒤의 것이 만든다.)
+   * 결과가 만들어졌으면 true.
+   */
+  private finalizeOnce(id: string): Promise<boolean> {
+    const before = this.finalizing.get(id) ?? Promise.resolve(false);
+    const p: Promise<boolean> = before.catch(() => false).then((done) => done || this.finalize(id)).finally(() => {
+      if (this.finalizing.get(id) === p) this.finalizing.delete(id);
+    });
+    this.finalizing.set(id, p);
+    return p;
+  }
+
+  /** 필요한 수의 조각이 모였는데 결과가 없으면 만든다. 이 호출이 결과를 만들었으면 true. 여러 번 불러도 된다. */
+  private async finalize(id: string): Promise<boolean> {
     const pre = await this.row(id);
     const { election: e, key } = this.knownOf(pre);
     const parts = await this.db.partialDecryption.findMany({ where: { electionId: id }, orderBy: { trustee: "asc" } });
     const have = parts.map((d) => d.trustee);
-    if (pre.phase !== "ACTIVE" || have.length < key.t) return;
+    if (statusOf(pre) !== "CLOSED" || pre.decryptionHold || have.length < key.t) return false;
     const tally = this.tally(e, await this.aggregateOf(pre, e), new Map(parts.map((d) => [d.trustee, d.shares as unknown as ShareJson[][]])));
-    await this.db.$transaction(async (tx) => {
+    return this.db.$transaction(async (tx) => {
       const cur = await this.lock(tx, id);
-      if (!cur || cur.phase !== "ACTIVE" || cur.count !== pre.count || cur.headHash !== pre.headHash) return;
+      if (!cur || statusOf(cur) !== "CLOSED" || cur.decryptionHold || cur.count !== pre.count || cur.headHash !== pre.headHash || cur.configVersion !== pre.configVersion) return false;
       // 그사이 조각이 더 들어왔으면 그 조각을 낸 쪽이 다시 만든다
-      if ((await this.submitted(id, tx)).join() !== have.join()) return;
+      if ((await this.submitted(id, tx)).join() !== have.join()) return false;
       await tx.boxElection.update({ where: { id }, data: { tally: json(tally), phase: "TALLIED" } });
+      return true;
     }, TX);
   }
 }
