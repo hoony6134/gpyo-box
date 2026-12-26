@@ -105,6 +105,29 @@ describe("선거 한 번 (재투표 없음)", () => {
     assert.equal(again.body.code, "TOKEN_USED");
   });
 
+  it("이미 쓴 투표권은 표의 증명을 보기 전에 거부하고, 같은 표의 재전송은 새로 적지 않는다", async () => {
+    const t = issue(sim), c = [pick(3), pick(2)];
+    assert.equal((await vote(s, sim, t, c)).status, 201);
+    c.forEach((x, k) => truth[k][x]++);
+    const count = (await http(s, "GET", path(sim))).body.head.count;
+    const en = (await getBoard(s, sim)).entries.find((x) => x.token === t.token)!;
+    // 같은 요청을 다시 보낸다 (응답을 못 받은 유권자, 또는 게시판의 값을 그대로 다시 보내는 사람)
+    const again = await http(s, "POST", path(sim, "/ballots"), { token: en.token, signature: en.signature, ballot: en.ballot });
+    assert.equal(again.status, 200);
+    assert.deepEqual(again.body, { receipt: en.receipt, revision: 0, chainHash: en.chainHash });
+    assert.equal(again.headers.get("cache-control"), "no-store");
+    // 길이는 맞지만 증명이 틀린 표: 증명을 검증했다면 BAD_BALLOT 이겠지만 그 전에 TOKEN_USED 로 끝난다
+    const broken = en.ballot.replace(/[0-9a-f]"\]\]\]\]$/, (m) => (m[0] === "0" ? "1" : "0") + m.slice(1));
+    assert.notEqual(broken, en.ballot);
+    const used = await http(s, "POST", path(sim, "/ballots"), { token: en.token, signature: en.signature, ballot: broken });
+    assert.equal(used.status, 409);
+    assert.equal(used.body.code, "TOKEN_USED");
+    // 쓰지 않은 투표권이면 같은 표가 증명 검증까지 가서 BAD_BALLOT 이 된다
+    const fresh = issue(sim);
+    assert.equal((await http(s, "POST", path(sim, "/ballots"), { token: fresh.token, signature: fresh.signature, ballot: broken })).body.code, "BAD_BALLOT");
+    assert.equal((await http(s, "GET", path(sim))).body.head.count, count);
+  });
+
   it("투표권 서명이 틀리면 403", async () => {
     const t = issue(sim);
     const flipped = t.signature.slice(0, -2) + (t.signature.endsWith("00") ? "01" : "00");
@@ -217,6 +240,10 @@ describe("선거 한 번 (재투표 없음)", () => {
     const twice = await post({ trustee: 0, shares: s0 });
     assert.equal(twice.status, 409);
     assert.equal(twice.body.code, "ALREADY_SUBMITTED");
+    // 이미 낸 위원의 번호로 온 요청은 조각을 검증하지 않고 거부한다 (엉터리 조각이어도 BAD_PROOF 가 아니다)
+    const junk = s0.map((row) => row.map(() => ({ d: "00".repeat(32), proof: { c: "00".repeat(32), z: "00".repeat(32) } })));
+    assert.equal((await post({ trustee: 0, shares: junk })).body.code, "ALREADY_SUBMITTED");
+    assert.equal((await post({ trustee: 1, shares: junk })).body.code, "BAD_PROOF");
     // 복호화가 시작된 뒤에는 연장할 수 없다
     assert.equal((await register(s, sim, { closesAt: new Date(Date.now() + 3600_000).toISOString() })).body.code, "DECRYPTION_STARTED");
 
@@ -307,8 +334,9 @@ describe("재투표 허용", () => {
     const forged = await http(s, "POST", path(sim, "/ballots"), { token: seen.token, signature: seen.signature, ballot: castVote(sim.election, seen.token, [2]).ballot });
     assert.equal(forged.status, 409);
     assert.equal(forged.body.code, "REVOTE_DISABLED");
-    // 게시판에 있는 표를 그대로 다시 내도 받지 않는다
-    assert.equal((await http(s, "POST", path(sim, "/ballots"), { token: seen.token, signature: seen.signature, ballot: seen.ballot })).body.code, "REVOTE_DISABLED");
+    // 게시판에 있는 표를 그대로 다시 내면 새로 적지 않고 이미 있는 기록(revision 0)을 알려 줄 뿐이다
+    const resent = await http(s, "POST", path(sim, "/ballots"), { token: seen.token, signature: seen.signature, ballot: seen.ballot });
+    assert.deepEqual([resent.status, resent.body.revision], [200, 0]);
     assert.equal((await http(s, "GET", path(sim))).body.head.count, 1);
     // 마감 시각 변경(조기 종료)은 그대로 된다
     assert.equal((await close(s, sim)).body.status, "CLOSED");

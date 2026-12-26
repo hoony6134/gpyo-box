@@ -2,7 +2,7 @@ import { Injectable } from "@nestjs/common";
 import prismaPkg, { type BoxElection, type Prisma } from "@prisma/client";
 import {
   aggregateTrusted, chainNext, checkBallot, checkToken, checkTrusteeShares, contestShape, electionKey, genesisOf, keyMode, receiptOf, tallyFromAggregate,
-  type BoardJson, type ElectionJson, type RistrettoPoint, type ShareJson, type TallyJson,
+  type BoardJson, type Ct, type ElectionJson, type RistrettoPoint, type ShareJson, type TallyJson,
 } from "gpyo-crypto";
 import { ApiError, badRequest } from "./errors.js";
 import { PrismaService } from "./prisma.service.js";
@@ -25,6 +25,19 @@ const pageChars = () => {
 const ENTRY_OVERHEAD = 1_000;
 const json = (v: unknown) => v as Prisma.InputJsonValue;
 
+/** 한 번 검증해 둔 선거 정보. raw 는 저장된 값의 글자 그대로이고, 그것이 같을 때만 다시 쓴다. */
+type Known = { raw: string; election: ElectionJson; h: RistrettoPoint; key: ReturnType<typeof keyMode> };
+/** 합친 암호문과 집계 대상 표 수 */
+type Aggregate = { agg: Ct<RistrettoPoint>[][]; counted: number };
+const KNOWN_MAX = 64, AGGREGATES_MAX = 8;
+/** 작은 기억 장소: 가득 차면 가장 오래 쓰지 않은 것부터 버린다. */
+function remember<V>(map: Map<string, V>, key: string, value: V, max: number): V {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value!);
+  return value;
+}
+
 const notFound = () => new ApiError(404, "ELECTION_NOT_FOUND", "선거를 찾을 수 없습니다.");
 const notOpen = (status: BoxStatus) =>
   new ApiError(409, "ELECTION_NOT_OPEN", status === "PENDING" ? "아직 투표가 시작되지 않았습니다." : "투표가 끝났습니다.");
@@ -41,24 +54,24 @@ export function statusOf(row: Pick<BoxElection, "phase" | "opensAt" | "closesAt"
 
 @Injectable()
 export class ElectionsService {
-  // 선거 공개키(위원 키의 곱)는 증명 검증까지 포함해 계산하므로 설정 버전별로 기억해 둔다.
-  private readonly keys = new Map<string, RistrettoPoint>();
+  // 선거 정보를 읽을 때마다 위원 키 증명(문턱 방식은 키 생성 의식 전체)을 다시 검증하면 누구나 값싼 조회로 계산을 시킬 수 있다.
+  // 검증한 결과를 설정 버전별로 기억해 두고, 저장된 값이 글자까지 같을 때만 다시 쓴다.
+  private readonly known = new Map<string, Known>();
+  // 마감된 게시판의 합친 암호문. 머리(기록 수와 체인 값)마다 한 번만 계산한다.
+  private readonly aggregates = new Map<string, Aggregate>();
 
   constructor(private readonly db: PrismaService) {}
 
-  private electionOf(row: BoxElection): ElectionJson {
-    return normalizeElection(row.election, row.id);
+  private knownOf(row: Pick<BoxElection, "id" | "configVersion" | "election">): Known {
+    const k = `${row.id}#${row.configVersion}`, raw = JSON.stringify(row.election);
+    const hit = this.known.get(k);
+    if (hit && hit.raw === raw) return remember(this.known, k, hit, KNOWN_MAX);
+    const election = normalizeElection(row.election, row.id); // 키 증명을 확인한다
+    return remember(this.known, k, { raw, election, h: electionKey(election).h, key: keyMode(election) }, KNOWN_MAX);
   }
 
-  private keyOf(row: BoxElection, e: ElectionJson): RistrettoPoint {
-    const k = `${row.id}#${row.configVersion}`;
-    let h = this.keys.get(k);
-    if (!h) {
-      h = electionKey(e).h;
-      if (this.keys.size > 256) this.keys.clear();
-      this.keys.set(k, h);
-    }
-    return h;
+  private electionOf(row: Pick<BoxElection, "id" | "configVersion" | "election">): ElectionJson {
+    return this.knownOf(row).election;
   }
 
   private async row(id: string): Promise<BoxElection> {
@@ -79,8 +92,7 @@ export class ElectionsService {
   }
 
   private view(row: BoxElection, submitted: number[]) {
-    const election = this.electionOf(row);
-    const key = keyMode(election);
+    const { election, key } = this.knownOf(row);
     return {
       election,
       status: statusOf(row),
@@ -165,7 +177,7 @@ export class ElectionsService {
     return this.view(await this.row(id), await this.submitted(id));
   }
 
-  async submitBallot(id: string, body: unknown): Promise<{ receipt: string; revision: number; chainHash: string }> {
+  async submitBallot(id: string, body: unknown): Promise<{ accepted: { receipt: string; revision: number; chainHash: string }; resent: boolean }> {
     const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
     const { token, signature, ballot } = b;
     if (!isToken(token) || !isHex(signature, 2048) || typeof ballot !== "string" || ballot.length > MAX_BALLOT_CHARS) throw badRequest();
@@ -174,14 +186,29 @@ export class ElectionsService {
     const pre = await this.row(id);
     const st = statusOf(pre);
     if (st !== "OPEN") throw notOpen(st);
-    const e = this.electionOf(pre);
+    const { election: e, h } = this.knownOf(pre);
     if (!checkToken(e, token, signature)) throw new ApiError(403, "BAD_TOKEN", "투표권 서명이 올바르지 않습니다.");
-    try {
-      checkBallot(e, this.keyOf(pre, e), token, ballot);
-    } catch {
-      throw new ApiError(400, "BAD_BALLOT", "표의 형식이나 증명이 올바르지 않습니다.");
-    }
+    const badBallot = () => new ApiError(400, "BAD_BALLOT", "표의 형식이나 증명이 올바르지 않습니다.");
+    // 표의 길이는 칸 수로 정해진다. 길이가 다르면 증명을 볼 것도 없다.
+    if (ballot.length !== ballotChars(e)) throw badBallot();
     const receipt = receiptOf(ballot);
+
+    // 증명 검증(칸마다 수 ms)보다 먼저, 값싼 조회로 걸러 낸다. 투표권과 서명은 한 번 쓰이면 게시판에 공개되므로,
+    // 이 순서가 아니면 누구나 공개된 값을 다시 보내 요청마다 증명 전체를 검증하게 만들 수 있다.
+    const mine = await this.db.ballotEntry.findMany({
+      where: { electionId: id, token }, orderBy: { revision: "desc" }, select: { revision: true, receipt: true, chainHash: true },
+    });
+    // 이미 기록된 표를 그대로 다시 보낸 경우: 새로 적지 않고 그 기록의 접수 내용을 다시 알려 준다 (응답을 못 받은 유권자의 재전송)
+    const same = mine.find((en) => en.receipt === receipt);
+    if (same) return { accepted: { receipt, revision: same.revision, chainHash: same.chainHash }, resent: true };
+    if (mine.length && !e.allowRevote) throw new ApiError(409, "TOKEN_USED", "이미 사용한 투표권입니다.");
+    if (mine.length && !revoteEnabled()) throw new ApiError(409, "REVOTE_DISABLED", "이 투표함은 표 고쳐 내기를 받지 않습니다. 처음 낸 표가 그대로 집계됩니다.");
+
+    try {
+      checkBallot(e, h, token, ballot);
+    } catch {
+      throw badBallot();
+    }
 
     // 잠금 안에서: revision 규칙과 체인에 덧붙이기
     try {
@@ -201,7 +228,7 @@ export class ElectionsService {
           data: { electionId: id, index: cur.count, token, signature, revision, ballot, receipt, prevHash: cur.headHash, chainHash },
         });
         await tx.boxElection.update({ where: { id }, data: { count: cur.count + 1, headHash: chainHash } });
-        return { receipt, revision, chainHash };
+        return { accepted: { receipt, revision, chainHash }, resent: false };
       }, TX);
     } catch (err) {
       if (err instanceof prismaPkg.Prisma.PrismaClientKnownRequestError && err.code === "P2002") throw changed();
@@ -221,13 +248,12 @@ export class ElectionsService {
       where: { id },
       include: {
         entries: { orderBy: { index: "asc" }, select: { token: true, signature: true, revision: true, ballot: true, receipt: true, chainHash: true } },
-        decryptions: { orderBy: { trustee: "asc" } },
       },
     });
     if (!row) throw notFound();
-    const { entries, decryptions, ...rest } = row;
+    const { entries, ...rest } = row;
     const board: BoardJson = { format: "gpyo-board/v1", election: this.electionOf(rest), entries, tally: (rest.tally as TallyJson | null) ?? null };
-    return { row: rest, board, decryptions };
+    return { row: rest, board };
   }
 
   async board(id: string): Promise<BoardJson> {
@@ -266,27 +292,32 @@ export class ElectionsService {
   async submitDecryption(id: string, body: unknown) {
     const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
     const trustee = b.trustee;
-    const snap = await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" });
+    // 값싼 검사를 먼저 한다: 선거 행 하나와 낸 위원의 번호만 읽고, 상태·보류·위원 번호·조각의 모양·중복을 본다.
+    // 게시판 전체를 읽고 표를 합치는 일은 이 검사를 모두 지난 요청에만 한다 (이 경로에는 인증이 없다).
+    const pre = await this.row(id);
     // required: 전원 방식은 위원 전원(n), 문턱 방식은 아무 t 명
-    const e = snap.board.election, { mode, n, t: required } = keyMode(e);
-    this.requireDecryptable(snap.row);
+    const { election: e, key: { mode, n, t: required } } = this.knownOf(pre);
+    this.requireDecryptable(pre);
     if (typeof trustee !== "number" || !Number.isInteger(trustee) || trustee < 0 || trustee >= n) throw badRequest("개표 위원 번호가 올바르지 않습니다.");
     const shares = parseShares(e, b.shares);
     const already = () => new ApiError(409, "ALREADY_SUBMITTED", "이미 부분 복호화를 제출한 위원입니다.");
-    if (snap.decryptions.some((d) => d.trustee === trustee)) throw already();
+    if ((await this.submitted(id)).includes(trustee)) throw already();
     const badProof = () => new ApiError(400, "BAD_PROOF", "부분 복호화의 증명이 올바르지 않습니다.");
 
     // 증명이 곧 인증이다: 위원의 공개키(문턱 방식은 키 생성 기록에서 나온 그 위원의 검증 키)로, 지금 게시판의 합친 암호문에 대한 조각인지 확인한다.
-    const others = new Map(snap.decryptions.map((d) => [d.trustee, d.shares as unknown as ShareJson[][]]));
+    const sum = await this.aggregateOf(pre, e);
+    if (!this.verifyShares(e, sum, trustee, shares)) throw badProof();
+    const others = new Map((await this.db.partialDecryption.findMany({ where: { electionId: id } })).map((d) => [d.trustee, d.shares as unknown as ShareJson[][]]));
+    if (others.has(trustee)) throw already();
     let tally: TallyJson | null = null;
     if (others.size >= required - 1) {
-      // 이 조각으로 필요한 수가 차면 결과를 만들면서 전체를 한 번에 검증한다 (앞선 조각은 받을 때 이미 검증했다).
+      // 이 조각으로 필요한 수가 차면 결과를 만든다. 실리는 조각은 모두 다시 검증된다.
       try {
-        tally = this.tally(snap.board, new Map(others).set(trustee, shares));
+        tally = this.tally(e, sum, new Map(others).set(trustee, shares));
       } catch {
         throw badProof();
       }
-    } else if (!this.verifyShares(snap.board, trustee, shares)) throw badProof();
+    }
 
     let submitted: number[];
     try {
@@ -294,7 +325,7 @@ export class ElectionsService {
         const cur = await this.lock(tx, id);
         if (!cur) throw notFound();
         this.requireDecryptable(cur);
-        if (cur.count !== snap.row.count || cur.headHash !== snap.row.headHash || cur.configVersion !== snap.row.configVersion) throw changed();
+        if (cur.count !== pre.count || cur.headHash !== pre.headHash || cur.configVersion !== pre.configVersion) throw changed();
         const before = await this.submitted(id, tx);
         if (before.includes(trustee)) throw already();
         await tx.partialDecryption.create({ data: { electionId: id, trustee, shares: json(shares) } });
@@ -326,10 +357,28 @@ export class ElectionsService {
   // 표는 받을 때 서명·증명을 모두 확인했으므로, 개표에서는 저장된 표를 그대로 합친다.
   // 게시판 전체를 다시 검증하지 않아 표 수에 비례하는 시간이 크게 줄어든다. (전체 재검증은 누구나 verifyBoard 로 한다)
 
+  /**
+   * 마감된 게시판의 합친 암호문. 표를 모두 읽어 다시 해석하는 데 표 수에 비례하는 시간이 들므로 머리마다 한 번만 계산해 기억한다.
+   * 첫 조각이 들어온 뒤에는 게시판이 더 바뀌지 않으므로(재등록은 DECRYPTION_STARTED) 개표가 끝날 때까지 같은 값을 쓴다.
+   * 읽는 사이에 게시판이 바뀌었으면(조각이 들어오기 전의 연장) BOARD_CHANGED 로 물린다.
+   */
+  private async aggregateOf(row: Pick<BoxElection, "id" | "configVersion" | "count" | "headHash">, e: ElectionJson): Promise<Aggregate> {
+    const k = `${row.id}#${row.configVersion}#${row.count}#${row.headHash}`;
+    const hit = this.aggregates.get(k);
+    if (hit) return remember(this.aggregates, k, hit, AGGREGATES_MAX);
+    const entries = await this.db.$transaction(async (tx) => {
+      const cur = await tx.boxElection.findUnique({ where: { id: row.id }, select: { configVersion: true, count: true, headHash: true } });
+      if (!cur) throw notFound();
+      if (cur.count !== row.count || cur.headHash !== row.headHash || cur.configVersion !== row.configVersion) throw changed();
+      return tx.ballotEntry.findMany({ where: { electionId: row.id }, orderBy: { index: "asc" }, select: { token: true, revision: true, ballot: true } });
+    }, { ...TX, isolationLevel: "RepeatableRead" });
+    return remember(this.aggregates, k, aggregateTrusted(e, entries), AGGREGATES_MAX);
+  }
+
   /** 위원 한 명의 조각이 합친 암호문에 대한 올바른 부분 복호화인지 (PROTOCOL.md 5절) */
-  private verifyShares(board: BoardJson, trustee: number, shares: ShareJson[][]): boolean {
+  private verifyShares(e: ElectionJson, sum: Aggregate, trustee: number, shares: ShareJson[][]): boolean {
     try {
-      checkTrusteeShares(board.election, aggregateTrusted(board.election, board.entries).agg, trustee, shares);
+      checkTrusteeShares(e, sum.agg, trustee, shares);
       return true;
     } catch {
       return false;
@@ -341,11 +390,10 @@ export class ElectionsService {
    * 전원 방식: 위원 전원의 조각을 번호 순서로 놓는다. 문턱 방식: 낸 위원의 번호를 오름차순으로 `trustees` 에 적고 조각도 그 순서로 놓는다
    * (t 명보다 많이 모였으면 모두 싣고, 실린 조각은 모두 검증한다. PROTOCOL.md 9.6절).
    */
-  private tally(board: BoardJson, parts: Map<number, ShareJson[][]>): TallyJson {
-    const e = board.election, { mode, n } = keyMode(e);
+  private tally(e: ElectionJson, { agg, counted }: Aggregate, parts: Map<number, ShareJson[][]>): TallyJson {
+    const { mode, n } = keyMode(e);
     const who = [...parts.keys()].sort((x, y) => x - y);
     if (mode === "all" && who.length !== n) throw new Error("조각 수");
-    const { agg, counted } = aggregateTrusted(e, board.entries);
     const decryptions = e.contests.map((c, k) => Array.from({ length: contestShape(c).cells }, (_, o) => who.map((j) => parts.get(j)![k][o])));
     if (mode === "all") return { decryptions, counts: tallyFromAggregate(e, agg, decryptions, counted) };
     return { trustees: who, decryptions, counts: tallyFromAggregate(e, agg, decryptions, counted, who) };
@@ -353,13 +401,15 @@ export class ElectionsService {
 
   /** 필요한 수의 조각이 모였는데 결과가 없으면 만든다. */
   private async finalize(id: string): Promise<void> {
-    const snap = await this.db.$transaction((tx) => this.snapshot(id, tx), { ...TX, isolationLevel: "RepeatableRead" });
-    const have = snap.decryptions.map((d) => d.trustee);
-    if (snap.row.phase !== "ACTIVE" || have.length < keyMode(snap.board.election).t) return;
-    const tally = this.tally(snap.board, new Map(snap.decryptions.map((d) => [d.trustee, d.shares as unknown as ShareJson[][]])));
+    const pre = await this.row(id);
+    const { election: e, key } = this.knownOf(pre);
+    const parts = await this.db.partialDecryption.findMany({ where: { electionId: id }, orderBy: { trustee: "asc" } });
+    const have = parts.map((d) => d.trustee);
+    if (pre.phase !== "ACTIVE" || have.length < key.t) return;
+    const tally = this.tally(e, await this.aggregateOf(pre, e), new Map(parts.map((d) => [d.trustee, d.shares as unknown as ShareJson[][]])));
     await this.db.$transaction(async (tx) => {
       const cur = await this.lock(tx, id);
-      if (!cur || cur.phase !== "ACTIVE" || cur.count !== snap.row.count || cur.headHash !== snap.row.headHash) return;
+      if (!cur || cur.phase !== "ACTIVE" || cur.count !== pre.count || cur.headHash !== pre.headHash) return;
       // 그사이 조각이 더 들어왔으면 그 조각을 낸 쪽이 다시 만든다
       if ((await this.submitted(id, tx)).join() !== have.join()) return;
       await tx.boxElection.update({ where: { id }, data: { tally: json(tally), phase: "TALLIED" } });
